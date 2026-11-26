@@ -1,0 +1,1062 @@
+--- a/drivers/input/hakios.input.c
++++ b/drivers/input/hakios.input.c
+@@ -276,6 +276,16 @@
+ #include "xuanyuan/s3910-protocol.inc"
+ #include "xuanyuan/s3910-hakios.inc"
+ 
++#if __has_include("xuanyuan/wifi-firmware.inc")
++#define XUANYUAN_WIFI 1
++#include "xuanyuan/nw_abi.h"
++#include "xuanyuan/WifiDma.c"
++#include "xuanyuan/wifi-firmware.inc"
++#include "xuanyuan/xuanyuan-wifi-xnu.inc"
++#else
++void xuanyuan_wifi_quiesce(void) {}
++#endif
++
+ void
+ hakios_input_init(void)
+ {
+@@ -289,6 +299,9 @@
+ 	hakios_virtio_input_init();
+ 	hakios_goodix_init();
+ 	hakios_s3910_init();
++#ifdef XUANYUAN_WIFI
++	xuanyuan_wifi_init();
++#endif
+ 	hakios_buttons_init();
+ 	hakios_battery_init();
+ 	hakios_ufs_init();
+--- /dev/null
++++ b/drivers/input/xuanyuan/xuanyuan-wifi-handoff.h
+@@ -0,0 +1,6 @@
++/* Addresses passed in /chosen after EFI prepares the cold Peach endpoint. */
++struct xuanyuan_wifi_handoff {
++	uint64_t bar, bar_size, dma, dma_size;
++	uint64_t smmu_context;
++};
++#define XUANYUAN_WIFI_DMA_SIZE (64u << 20)
+--- /dev/null
++++ b/drivers/input/xuanyuan/xuanyuan-wifi-lz4.h
+@@ -0,0 +1,48 @@
++/* Decode one LZ4 block into the dedicated firmware DMA buffer. */
++static bool wifi_lz4_decode(const uint8_t *in, size_t bytes, uint8_t *out, size_t size)
++{
++	const uint8_t *end = in + bytes;
++	size_t written = 0;
++	while (in < end) {
++		const uint8_t token = *in++;
++		size_t literals = token >> 4;
++		if (literals == 15) {
++			uint8_t part;
++			do {
++				if (in == end)
++					return false;
++				part = *in++;
++				literals += part;
++			} while (part == 255);
++		}
++		if (literals > (size_t)(end - in) || literals > size - written)
++			return false;
++		for (size_t i = 0; i < literals; ++i)
++			out[written++] = *in++;
++		if (in == end)
++			return written == size;
++		if (end - in < 2)
++			return false;
++		const size_t offset = in[0] | ((size_t)in[1] << 8);
++		in += 2;
++		if (!offset || offset > written)
++			return false;
++		size_t match = 4 + (token & 15);
++		if ((token & 15) == 15) {
++			uint8_t part;
++			do {
++				if (in == end)
++					return false;
++				part = *in++;
++				match += part;
++			} while (part == 255);
++		}
++		if (match > size - written)
++			return false;
++		for (size_t i = 0; i < match; ++i) {
++			out[written] = out[written - offset];
++			++written;
++		}
++	}
++	return false;
++}
+--- /dev/null
++++ b/drivers/input/xuanyuan/xuanyuan-wifi-xnu.inc
+@@ -0,0 +1,959 @@
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <os/atomic_private.h>
++#include <sys/errno.h>
++#include <sys/hakios.net.h>
++#include <sys/hakios.sta.h>
++#include "xuanyuan-wifi-handoff.h"
++#include "xuanyuan-wifi-lz4.h"
++#include "hakios_mhi_boot.h"
++
++extern kern_return_t thread_terminate(thread_t thread);
++static PwDma peach_dma;
++static vm_offset_t peach_config;
++static uint16_t peach_pcie;
++static unsigned peach_stop_requested, peach_dma_active;
++static struct {
++	const volatile uint32_t *dbi, *smmu, *context;
++	uint64_t last_ms, samples;
++	uint32_t ltssm, link, gfsr, fsr;
++	unsigned changes;
++} peach_transport;
++
++static uint64_t
++peach_now(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000;
++}
++
++#ifndef PEACH_BUSY_STEP
++#define PEACH_BUSY_STEP 0
++#endif
++static void peach_sleep(unsigned ms) { IOSleep(ms ? ms : 1); }
++
++static void
++peach_transport_sample(const char *phase, uint64_t now)
++{
++	const volatile uint32_t *dbi = peach_transport.dbi;
++	const volatile uint32_t *smmu = peach_transport.smmu;
++	const volatile uint32_t *context = peach_transport.context;
++	if (!dbi || !smmu || !context)
++		return;
++
++	peach_transport.last_ms = now;
++	peach_transport.samples++;
++	const uint32_t ltssm = dbi[0x728 / 4] & 0x3f;
++	const uint32_t link = dbi[0x72c / 4];
++	const uint32_t gfsr = smmu[0x48 / 4];
++	const uint32_t fsr = context[0x58 / 4];
++	if (!phase) {
++		if (ltssm == peach_transport.ltssm && link == peach_transport.link &&
++		    gfsr == peach_transport.gfsr && fsr == peach_transport.fsr)
++			return;
++		peach_transport.changes++;
++	}
++	peach_transport.ltssm = ltssm;
++	peach_transport.link = link;
++	peach_transport.gfsr = gfsr;
++	peach_transport.fsr = fsr;
++	if (!phase && peach_transport.changes > 32)
++		return;
++	hakios_tl("XWIFI transport t=%llu phase=%s stage=%u samples=%llu changes=%u ltssm=%x link=%x gfsr=%x fsr=%x\n",
++	    now, phase ? phase : "change", nw_wifi_stats.stage, peach_transport.samples,
++	    peach_transport.changes, ltssm, link, gfsr, fsr);
++	if (gfsr || fsr)
++		hakios_tl("XWIFI transport syndrome t=%llu gsyn=%x/%x/%x fsyn=%x far=%x/%x\n",
++		    now, smmu[0x50 / 4], smmu[0x54 / 4], smmu[0x58 / 4],
++		    context[0x68 / 4], context[0x64 / 4], context[0x60 / 4]);
++}
++
++static void
++peach_poll(void)
++{
++	if (!peach_transport.dbi || !peach_transport.smmu || !peach_transport.context)
++		return;
++	const uint64_t now = peach_now();
++	if (now != peach_transport.last_ms)
++		peach_transport_sample(NULL, now);
++}
++
++static void
++peach_transport_init(uint64_t context_pa)
++{
++	if (context_pa < 0x15002000 || context_pa >= 0x15100000 || (context_pa & 0xfff))
++		return;
++
++	peach_transport.dbi = (const volatile uint32_t *)
++	    ml_io_map_unmappable(0x40000000, PAGE_SIZE, VM_WIMG_IO);
++#ifdef XUANYUAN_WIFI_SLOT7_POWER
++	extern void nw_wifi_slot7_set_ltssm(const volatile uint32_t *);
++	if (peach_transport.dbi)
++		nw_wifi_slot7_set_ltssm(peach_transport.dbi + 0x728 / 4);
++#endif
++	peach_transport.smmu = (const volatile uint32_t *)
++	    ml_io_map_unmappable(0x15000000, PAGE_SIZE, VM_WIMG_IO);
++	const vm_offset_t context_page = ml_io_map_unmappable(context_pa & ~(uint64_t)PAGE_MASK,
++	    PAGE_SIZE, VM_WIMG_IO);
++	if (context_page)
++		peach_transport.context = (const volatile uint32_t *)(context_page + (context_pa & PAGE_MASK));
++	hakios_tl("XWIFI transport mapped dbi=%u smmu=%u context=%u\n",
++	    !!peach_transport.dbi, !!peach_transport.smmu, !!peach_transport.context);
++	peach_transport_sample("before-driver", peach_now());
++}
++static void peach_halt(void) { hakios_tl("XWIFI ath12k halted\n"); }
++static void
++peach_log(int level, const char *line)
++{
++	if (level <= 6)
++		hakios_tl("XWIFI %s\n", line);
++}
++
++static void *
++peach_alloc(size_t size)
++{
++	if (size > SIZE_MAX - 16)
++		return NULL;
++	size_t total = size + 16;
++	uint8_t *p = kalloc_data(total, Z_WAITOK);
++	if (!p)
++		return NULL;
++	memcpy(p, &total, sizeof(total));
++	return p + 16;
++}
++
++static void
++peach_free(void *p)
++{
++	if (p) {
++		uint8_t *base = (uint8_t *)p - 16;
++		size_t size;
++		memcpy(&size, base, sizeof(size));
++		kfree_data(base, size);
++	}
++}
++
++static void *peach_dma_alloc(size_t size, uint64_t *bus) { return pw_dma_alloc(&peach_dma, size, bus); }
++static void peach_dma_free(__unused size_t size, void *p, __unused uint64_t bus) { pw_dma_free(&peach_dma, p); }
++static uint64_t peach_dma_map(void *p, size_t size, __unused int dir)
++{
++	uint64_t bus = pw_dma_bus(&peach_dma, p);
++	return bus && pw_dma_va(&peach_dma, bus, size) ? bus : 0;
++}
++static void peach_dma_sync(__unused uint64_t bus, __unused size_t size, __unused int dir)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++int
++hakios_peach_rx_dma_sample(uint64_t bus, size_t size, uint32_t *digest)
++{
++	const volatile uint32_t *words =
++	    (const volatile uint32_t *)pw_dma_va(&peach_dma, bus, size);
++	if (!words || (bus & 3) || (size & 3))
++		return EINVAL;
++	__asm__ volatile("dsb sy" ::: "memory");
++	uint32_t hash = 2166136261u;
++	for (size_t i = 0; i < size / sizeof(*words); ++i)
++		hash = (hash ^ words[i]) * 16777619u;
++	*digest = hash;
++	return 0;
++}
++
++static void peach_pcie_errors(const char *phase);
++
++void
++hakios_peach_rx_dma_transport(const char *phase)
++{
++	peach_transport_sample(phase, peach_now());
++	if (phase && (!strcmp(phase, "probe-before") ||
++	    !strcmp(phase, "ce-transition-before") || !strcmp(phase, "ce-transition") ||
++	    !strcmp(phase, "tx-ring-live") || !strcmp(phase, "tx-ring-fault")))
++		peach_pcie_errors(phase);
++}
++
++static int
++peach_fw(const char *name, const uint8_t **data, size_t *size)
++{
++	static uint8_t *amss;
++	static const struct { const char *driver_name, *phone_name; } files[] = {
++		{"amss.bin", "amss20.bin"}, {"regdb.bin", "regdb_xiaomi.bin"},
++		{"m3.bin", "phy_ucode20.elf"}, {"aux_ucode.bin", "aux_ucode20.elf"},
++		{"qdss_trace_config.cfg", "qdss_trace_config_v2.cfg"},
++	};
++	const char *base = strrchr(name, '/');
++	base = base ? base + 1 : name;
++	const char *file = NULL;
++	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
++		if (!strcmp(base, files[i].driver_name)) {
++			file = files[i].phone_name;
++			break;
++		}
++	}
++	if (!strncmp(base, "bdwlan.", 7))
++		file = "bd_o1.elf";
++	if (!file)
++		return ENOENT;
++	for (unsigned i = 0; i < sizeof(peach_firmware) / sizeof(peach_firmware[0]); ++i) {
++		if (!strcmp(file, peach_firmware[i].name)) {
++			*data = peach_firmware[i].data;
++			*size = peach_firmware[i].size;
++			if (peach_firmware[i].stored_size != *size) {
++				if (!amss) {
++					uint8_t *decoded = kalloc_data(*size, Z_WAITOK);
++					if (!decoded)
++						return ENOMEM;
++					if (!wifi_lz4_decode(*data, peach_firmware[i].stored_size, decoded, *size)) {
++						kfree_data(decoded, *size);
++						return EIO;
++					}
++					amss = decoded;
++				}
++				*data = amss;
++			}
++			hakios_tl("XWIFI embedded firmware %s bytes=%zu\n", file, *size);
++			return 0;
++		}
++	}
++	return ENOENT;
++}
++
++static volatile uint8_t *
++peach_cfg(int offset, int size)
++{
++	uint32_t off = offset;
++	if (off & 0x80000000u) {
++		if (!peach_pcie || (off & 0x7fff0000u))
++			return NULL;
++		off = peach_pcie + (off & 0xffff);
++	}
++	if (!(size == 1 || size == 2 || size == 4) || (off & (size - 1)) || off > 4096u - size)
++		return NULL;
++	return (volatile uint8_t *)(peach_config + off);
++}
++static int peach_cfg_read(int off, int size, uint32_t *out)
++{
++	volatile uint8_t *p = peach_cfg(off, size);
++	if (!p)
++		return EINVAL;
++	*out = size == 4 ? *(volatile uint32_t *)p : size == 2 ? *(volatile uint16_t *)p : *p;
++	return 0;
++}
++
++/* Config space remains independently readable when the BAR0 aperture stalls. */
++static void
++peach_pcie_error_snapshot(const volatile uint32_t *cfg, const char *port,
++    const char *phase)
++{
++	if (!cfg)
++		return;
++	const uint64_t now = peach_now();
++	const uint32_t status = cfg[1] >> 16;
++	uint32_t at = 0x100;
++	uint32_t aer = 0;
++	for (unsigned i = 0; i < 32 && at >= 0x100 && at <= 0xffc && !(at & 3); ++i) {
++		const uint32_t header = cfg[at / 4];
++		if ((header & 0xffff) == 1 && at <= 0xfd4) {
++			aer = at;
++			break;
++		}
++		at = header >> 20;
++	}
++	hakios_tl("XWIFI PCI errors t=%llu phase=%s port=%s status=%x aer=%x ue=%x ce=%x first=%x header=%x/%x/%x/%x\n",
++	    now, phase, port, status, aer,
++	    aer ? cfg[(aer + 4) / 4] : 0, aer ? cfg[(aer + 0x10) / 4] : 0,
++	    aer ? cfg[(aer + 0x18) / 4] & 31 : 0,
++	    aer ? cfg[(aer + 0x1c) / 4] : 0, aer ? cfg[(aer + 0x20) / 4] : 0,
++	    aer ? cfg[(aer + 0x24) / 4] : 0, aer ? cfg[(aer + 0x28) / 4] : 0);
++}
++
++static void
++peach_pcie_power_snapshot(const volatile uint32_t *cfg, const char *port,
++    const char *phase)
++{
++	if (!cfg)
++		return;
++	uint32_t pmcsr = ~0u, link = ~0u, dev2 = ~0u, l1ctl1 = ~0u, l1ctl2 = ~0u;
++	uint32_t at = cfg[0x34 / 4] & 0xfc;
++	for (unsigned i = 0; i < 48 && at >= 0x40 && at <= 0xfc; ++i) {
++		const uint32_t header = cfg[at / 4];
++		if ((header & 0xff) == 1 && at <= 0xf8)
++			pmcsr = cfg[(at + 4) / 4] & 0xffff;
++		if ((header & 0xff) == 0x10 && at <= 0xd4) {
++			link = cfg[(at + 0x10) / 4];
++			dev2 = cfg[(at + 0x28) / 4] & 0xffff;
++		}
++		at = (header >> 8) & 0xfc;
++	}
++	at = 0x100;
++	for (unsigned i = 0; i < 32 && at >= 0x100 && at <= 0xffc && !(at & 3); ++i) {
++		const uint32_t header = cfg[at / 4];
++		if ((header & 0xffff) == 0x1e && at <= 0xff0) {
++			l1ctl1 = cfg[(at + 8) / 4];
++			l1ctl2 = cfg[(at + 0xc) / 4];
++			break;
++		}
++		at = header >> 20;
++	}
++	hakios_tl("XWIFI PCI power t=%llu phase=%s port=%s pmcsr=%x link=%x devctl2=%x l1ctl=%x/%x\n",
++	    peach_now(), phase, port, pmcsr, link, dev2, l1ctl1, l1ctl2);
++}
++
++static void
++peach_pcie_errors(const char *phase)
++{
++	const volatile uint32_t *endpoint = (const volatile uint32_t *)peach_config;
++	peach_pcie_error_snapshot(endpoint, "endpoint", phase);
++	peach_pcie_error_snapshot(peach_transport.dbi, "root", phase);
++	peach_pcie_power_snapshot(endpoint, "endpoint", phase);
++	peach_pcie_power_snapshot(peach_transport.dbi, "root", phase);
++}
++
++static int peach_cfg_write(int off, int size, uint32_t val)
++{
++	if (off == 4 && (val & 4) && os_atomic_load(&peach_stop_requested, acquire))
++		return ENETDOWN;
++	volatile uint8_t *p = peach_cfg(off, size);
++	if (!p)
++		return EINVAL;
++	if (size == 4)
++		*(volatile uint32_t *)p = val;
++	else if (size == 2)
++		*(volatile uint16_t *)p = val;
++	else
++		*p = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++	return 0;
++}
++static int peach_msi(uint32_t *lo, uint32_t *hi, uint32_t *data)
++{
++	*lo = (uint32_t)peach_dma.bus;
++	*hi = 0;
++	*data = 0;
++	return 0;
++}
++static void *peach_map(uint64_t pa, size_t size)
++{
++	return pw_dma_va(&peach_dma, pa, size);
++}
++
++static void
++peach_report_mhi(const struct nw_board *board)
++{
++	const volatile uint32_t *bar = board->bar;
++	const uint32_t bhi = bar[MHI_BHIOFF / 4];
++	if ((bhi & 3) || bhi < 0x100 || bhi > board->bar_len - MHI_BHI_EXECENV - sizeof(*bar))
++		return;
++	uint32_t old_status = UINT32_MAX, old_ee = UINT32_MAX;
++	for (unsigned i = 0; i <= 30; ++i) {
++		uint32_t status = bar[MHI_STATUS / 4], ee = bar[(bhi + MHI_BHI_EXECENV) / 4];
++		if (i == 0 || i == 30 || status != old_status || ee != old_ee)
++			hakios_tl("XWIFI after scan failure ms=%u mhi=%#x ee=%u\n", i * 100, status, ee);
++		if (status == UINT32_MAX || (status & MHI_STATUS_SYSERR))
++			break;
++		old_status = status;
++		old_ee = ee;
++		if (i < 30)
++			peach_sleep(100);
++	}
++}
++
++/* Settings used for the first passive scan in the public Peach port. */
++int hakios_dada_wifi_skip_nss(void) { return 1; }
++int hakios_dada_wifi_no_cbc(void) { return 1; }
++int hakios_dada_wifi_passive(void) { return 1; }
++uint32_t
++hakios_dada_wifi_credits(uint32_t offered)
++{
++	hakios_tl("XWIFI using firmware HTC credits=%u\n", offered);
++	return offered;
++}
++uint64_t hakios_dada_wifi_features(uint64_t features) { return features; }
++/* Keep the MAC and PHY awake for the first passive scan. */
++int hakios_dada_wifi_idle_ps(void) { return 0; }
++int hakios_dada_wifi_hw_mode(void) { return -1; }
++int hakios_dada_wifi_nm_modem(void) { return 0; }
++int hakios_dada_wifi_sar(void) { return 0; }
++uint32_t hakios_dada_wifi_vcmode(void) { return 0; }
++int hakios_dada_wifi_coex(void) { return 0; }
++int hakios_dada_wifi_cbc_cold(void) { return 0; }
++/* End a failed scan without attempting the port's unwired cold restart. */
++int hakios_dada_wifi_sol_crash(void) { return 1; }
++int hakios_dada_wifi_just_cycled(void) { return 0; }
++unsigned int hakios_dada_wifi_settle(void) { return 0; }
++void hakios_dada_wifi_cycle(void) {}
++int hakios_dada_wifi_rddm_seen(__unused uint64_t since) { return 0; }
++void hakios_dada_wifi_note(const char *note) { peach_log(6, note); }
++
++extern unsigned nw_wifi_peach_channels(uint16_t *, uint8_t *, unsigned);
++extern int nw_wifi_peach_scan_aborted(void);
++enum { PEACH_SCAN_IDLE, PEACH_SCAN_QUEUED, PEACH_SCAN_RUNNING, PEACH_SCAN_DONE };
++static unsigned peach_scan_state, peach_station_on;
++static int peach_scan_completion, peach_scan_error;
++static struct hakios_sta_scan peach_scan_request;
++static struct nw_bss_info peach_scan_cache[64];
++static unsigned peach_scan_count;
++static unsigned peach_link_up, peach_leave_pending, peach_tx_frames, peach_rx_frames;
++static int peach_join_result;
++static struct nw_wifi_status peach_link_status;
++static LCK_GRP_DECLARE(peach_link_group, "xuanyuan-wifi-link");
++static LCK_MTX_DECLARE(peach_link_lock, &peach_link_group);
++
++static void
++peach_scan_done(void)
++{
++	/* Called by the driver on the Peach worker. */
++	peach_scan_completion = nw_wifi_peach_scan_aborted() ? ECANCELED : 0;
++}
++
++static void
++peach_collect_scan(uint64_t started)
++{
++	uint64_t elapsed = peach_now() - started;
++	int count = nw_wifi_bss_count();
++	peach_scan_count = 0;
++	for (int i = 0; i < count && peach_scan_count < sizeof(peach_scan_cache) / sizeof(peach_scan_cache[0]); i++) {
++		struct nw_bss_info bss = {0};
++		if (nw_wifi_bss_get(i, &bss) || !bss.freq_mhz || bss.age_ms > elapsed ||
++		    bss.ssid_len > sizeof(bss.ssid) || bss.ie_len > sizeof(bss.ie))
++			continue;
++		peach_scan_cache[peach_scan_count++] = bss;
++	}
++}
++
++static int
++peach_station_scan(const struct hakios_sta_scan *request)
++{
++	if (!os_atomic_load(&peach_station_on, acquire) ||
++	    os_atomic_load(&peach_stop_requested, acquire))
++		return ENETDOWN;
++	peach_scan_request = *request;
++	os_atomic_store(&peach_scan_state, PEACH_SCAN_QUEUED, release);
++	const uint64_t deadline = peach_now() + 25000;
++	while (os_atomic_load(&peach_scan_state, acquire) != PEACH_SCAN_DONE) {
++		if (os_atomic_load(&peach_stop_requested, acquire))
++			return ENETDOWN;
++		if (peach_now() >= deadline) {
++			os_atomic_store(&peach_stop_requested, 1, release);
++			return ETIMEDOUT;
++		}
++		peach_sleep(10);
++	}
++	os_atomic_store(&peach_scan_state, PEACH_SCAN_IDLE, release);
++	return peach_scan_error;
++}
++
++static void
++peach_station_heard(void (*each)(const struct hakios_sta_bss *, void *), void *context)
++{
++	if (os_atomic_load(&peach_stop_requested, acquire) ||
++	    !os_atomic_load(&peach_station_on, acquire) || peach_scan_error)
++		return;
++	unsigned published = 0;
++	for (unsigned i = 0; i < peach_scan_count; i++) {
++		const struct nw_bss_info *src = &peach_scan_cache[i];
++		if (peach_scan_request.ssid_length &&
++		    (src->ssid_len != peach_scan_request.ssid_length ||
++		    memcmp(src->ssid, peach_scan_request.ssid, src->ssid_len)))
++			continue;
++		unsigned channel = 0;
++		while (channel < peach_scan_request.frequency_count &&
++		    peach_scan_request.frequencies[channel] != src->freq_mhz)
++			channel++;
++		if (peach_scan_request.frequency_count && channel == peach_scan_request.frequency_count)
++			continue;
++		struct hakios_sta_bss bss = {
++			.ssid_length = src->ssid_len, .frequency = src->freq_mhz, .rssi = src->signal_dbm,
++			.beacon_interval = src->beacon_int, .capability = src->caps,
++			.age_ms = src->age_ms, .elements_length = src->ie_len,
++		};
++		memcpy(bss.bssid, src->bssid, sizeof(bss.bssid));
++		memcpy(bss.ssid, src->ssid, src->ssid_len);
++		memcpy(bss.elements, src->ie, src->ie_len);
++		each(&bss, context);
++		published++;
++	}
++	hakios_tl("XWIFI Apple80211 results=%u\n", published);
++}
++
++static unsigned
++peach_station_channels(struct hakios_sta_channel *channels, unsigned most)
++{
++	uint16_t frequencies[96];
++	uint8_t radar[96];
++	unsigned count = nw_wifi_peach_channels(frequencies, radar, most < 96 ? most : 96);
++	for (unsigned i = 0; i < count; i++) {
++		channels[i].frequency = frequencies[i];
++		channels[i].flags = HAKIOS_STA_CHANNEL_PASSIVE | (radar[i] ? HAKIOS_STA_CHANNEL_RADAR : 0);
++	}
++	hakios_tl("XWIFI Apple80211 channels=%u\n", count);
++	return count;
++}
++
++static int
++peach_station_leave(const char *source)
++{
++	hakios_tl("XWIFI IP station leave source=%s t=%llu\n", source,
++	    (unsigned long long)peach_now());
++	os_atomic_store(&peach_leave_pending, 1, release);
++	const uint64_t deadline = peach_now() + 5000;
++	while (os_atomic_load(&peach_leave_pending, acquire)) {
++		if (os_atomic_load(&peach_stop_requested, acquire))
++			return ENETDOWN;
++		if (peach_now() >= deadline) {
++			os_atomic_store(&peach_stop_requested, 1, release);
++			return ETIMEDOUT;
++		}
++		peach_sleep(10);
++	}
++	return 0;
++}
++
++static int
++peach_station_leave_request(void)
++{
++	return peach_station_leave("station-ops");
++}
++
++static int
++peach_station_power(bool on)
++{
++	if (os_atomic_load(&peach_stop_requested, acquire))
++		return ENETDOWN;
++	os_atomic_store(&peach_station_on, on, release);
++	return on ? 0 : peach_station_leave("power-off");
++}
++
++static void
++peach_station_status(struct hakios_sta_state *state)
++{
++	if (!os_atomic_load(&peach_station_on, acquire) || os_atomic_load(&peach_stop_requested, acquire)) {
++		state->phase = HAKIOS_STA_OFF;
++		return;
++	}
++	lck_mtx_lock(&peach_link_lock);
++	if (os_atomic_load(&peach_link_up, relaxed)) {
++		state->phase = HAKIOS_STA_JOINED;
++		memcpy(state->bss.bssid, peach_link_status.bssid, sizeof(state->bss.bssid));
++		state->bss.ssid_length = peach_link_status.ssid_len;
++		memcpy(state->bss.ssid, peach_link_status.ssid, state->bss.ssid_length);
++		state->bss.frequency = peach_link_status.freq_mhz;
++		state->bss.rssi = peach_link_status.signal_dbm;
++	} else if (os_atomic_load(&peach_join_result, acquire) == EINPROGRESS) {
++		state->phase = HAKIOS_STA_JOINING;
++	} else {
++		state->phase = os_atomic_load(&peach_scan_state, acquire) == PEACH_SCAN_RUNNING ?
++		    HAKIOS_STA_SCANNING : HAKIOS_STA_IDLE;
++	}
++	lck_mtx_unlock(&peach_link_lock);
++}
++
++static int
++peach_station_join(const struct hakios_sta_join *request)
++{
++	static const uint8_t any_bssid[6];
++	static const char hex[] = "0123456789abcdef";
++	char key[64] = {0};
++	size_t length = 0;
++	if (!os_atomic_load(&peach_station_on, acquire) || os_atomic_load(&peach_stop_requested, acquire))
++		return ENETDOWN;
++	if (!request->ssid_length || request->ssid_length > sizeof(request->ssid))
++		return EINVAL;
++	if (request->security == HAKIOS_STA_WPA2_PSK) {
++		length = request->passphrase_length;
++		if (length) {
++			if (length < 8 || length > 63)
++				return EINVAL;
++			memcpy(key, request->passphrase, length);
++		} else {
++			for (unsigned i = 0; i < sizeof(request->pmk); i++) {
++				key[2 * i] = hex[request->pmk[i] >> 4];
++				key[2 * i + 1] = hex[request->pmk[i] & 15];
++			}
++			length = sizeof(key);
++		}
++	} else if (request->security != HAKIOS_STA_OPEN) {
++		return EOPNOTSUPP;
++	}
++
++	const uint8_t *bssid = memcmp(request->bssid, any_bssid, sizeof(any_bssid)) ? request->bssid : NULL;
++	os_atomic_store(&peach_join_result, EINPROGRESS, release);
++	int error = nw_wifi_connect(request->ssid, request->ssid_length, bssid, length ? key : NULL, length);
++	memset_s(key, sizeof(key), 0, sizeof(key));
++	if (error) {
++		os_atomic_store(&peach_join_result, EIO, release);
++		return EIO;
++	}
++	hakios_tl("XWIFI Apple80211 join queued security=%d\n", request->security);
++	const uint64_t deadline = peach_now() + 30000;
++	while ((error = os_atomic_load(&peach_join_result, acquire)) == EINPROGRESS) {
++		if (os_atomic_load(&peach_stop_requested, acquire))
++			return ENETDOWN;
++		if (peach_now() >= deadline) {
++			peach_station_leave("join-timeout");
++			return ETIMEDOUT;
++		}
++		peach_sleep(10);
++	}
++	return error;
++}
++
++static void
++peach_link_set(bool up)
++{
++	lck_mtx_lock(&peach_link_lock);
++	if (up) {
++		nw_wifi_status_get(&peach_link_status);
++		peach_link_status.ssid_len = MIN(peach_link_status.ssid_len, sizeof(peach_link_status.ssid));
++	}
++	os_atomic_store(&peach_link_up, up, release);
++	lck_mtx_unlock(&peach_link_lock);
++	hakios_net_link_state(up);
++	hakios_tl("XWIFI IP link up=%u t=%llu\n", up, (unsigned long long)peach_now());
++}
++
++static void
++peach_join_done(int result)
++{
++	static const int errors[] = {
++		[NW_RES_OK] = 0, [NW_RES_NOT_FOUND] = ENOENT, [NW_RES_TIMEOUT] = ETIMEDOUT,
++		[NW_RES_REJECTED] = ECONNREFUSED, [NW_RES_BAD_KEY] = EAUTH,
++		[NW_RES_UNSUPPORTED] = EOPNOTSUPP, [NW_RES_FAILED] = EIO,
++	};
++	int error = (unsigned)result < sizeof(errors) / sizeof(errors[0]) ? errors[result] : EIO;
++	peach_link_set(!error && os_atomic_load(&peach_station_on, acquire));
++	hakios_tl("XWIFI Apple80211 join result=%d error=%d\n", result, error);
++	os_atomic_store(&peach_join_result, error, release);
++}
++
++static void
++peach_link_lost(int reason)
++{
++	peach_link_set(false);
++	if (!os_atomic_load(&peach_leave_pending, acquire))
++		hakios_sta_lost(ECONNRESET);
++	hakios_tl("XWIFI Apple80211 link down reason=%d\n", reason);
++}
++
++#ifdef XUANYUAN_WIFI_ACK_LEASE30
++#include "ack.inc"
++#endif
++static void
++peach_dhcp_trace(const char *direction, const uint8_t *eth, size_t len, int error)
++{
++	if (len < 34 || eth[12] != 8 || eth[13] != 0)
++		return;
++	const uint8_t *ip = eth + 14;
++	unsigned ihl = (ip[0] & 15) * 4;
++	if ((ip[0] >> 4) != 4 || ihl < 20 || ip[9] != 17 ||
++	    (ip[6] & 0x3f) || ip[7] || 14 + ihl + 8 > len)
++		return;
++	const uint8_t *udp = ip + ihl;
++	if (udp[0] || udp[2] || !((udp[1] == 67 && udp[3] == 68) ||
++	    (udp[1] == 68 && udp[3] == 67)))
++		return;
++	unsigned udp_len = (udp[4] << 8) | udp[5];
++	unsigned ip_len = (ip[2] << 8) | ip[3];
++	if (udp_len < 248 || ihl + udp_len > ip_len || 14u + ip_len > len)
++		return;
++	const uint8_t *bootp = udp + 8;
++	if (memcmp(bootp + 236, "\x63\x82\x53\x63", 4))
++		return;
++	const uint8_t *opt = bootp + 240, *end = udp + udp_len;
++	unsigned type = 0;
++	while (opt < end) {
++		unsigned code = *opt++;
++		if (code == 255) break;
++		if (!code) continue;
++		if (opt == end) break;
++		unsigned n = *opt++;
++		if ((size_t)(end - opt) < n) break;
++		if (code == 53 && n == 1) { type = opt[0]; break; }
++		opt += n;
++	}
++#ifdef XUANYUAN_WIFI_ACK_LEASE30
++	if (type == 5 && udp[1] == 67 && !strcmp(direction, "rx"))
++		lease30_start(bootp);
++#endif
++#ifdef XUANYUAN_WIFI_OFFER_XID
++	hakios_tl("XWIFI IP DHCP %s type=%u xid=%02x%02x%02x%02x rc=%d t=%llu len=%u\n",
++	    direction, type, bootp[4], bootp[5], bootp[6], bootp[7], error,
++	    (unsigned long long)peach_now(), (unsigned)len);
++#else
++	hakios_tl("XWIFI IP DHCP %s type=%u xid=%02x%02x%02x%02x rc=%d t=%llu\n",
++	    direction, type, bootp[4], bootp[5], bootp[6], bootp[7], error,
++	    (unsigned long long)peach_now());
++#endif
++}
++
++static bool
++peach_station_tx(mbuf_t packet, size_t length)
++{
++	uint8_t frame[HAKIOS_NET_FRAME_MAX];
++	if (length < 14 || length > sizeof(frame) || !os_atomic_load(&peach_link_up, acquire) ||
++	    !os_atomic_load(&peach_station_on, acquire) || os_atomic_load(&peach_stop_requested, acquire) ||
++	    mbuf_copydata(packet, 0, length, frame))
++		return false;
++	int error = nw_wifi_tx(frame, length);
++	peach_dhcp_trace("tx", frame, length, error);
++	if (error) return false;
++	if (os_atomic_inc_orig(&peach_tx_frames, relaxed) == 0)
++		hakios_tl("XWIFI en0 first Ethernet TX queued\n");
++	return true;
++}
++
++static void
++peach_station_rx(const uint8_t *frame, size_t length)
++{
++	if (length < 14 || length > HAKIOS_NET_FRAME_MAX ||
++	    !os_atomic_load(&peach_link_up, acquire) || !os_atomic_load(&peach_station_on, acquire))
++		return;
++	peach_dhcp_trace("rx", frame, length, 0);
++	hakios_net_input(frame, length);
++	if (os_atomic_inc_orig(&peach_rx_frames, relaxed) == 0)
++		hakios_tl("XWIFI en0 first Ethernet RX delivered\n");
++}
++
++static bool
++peach_station_attach(void)
++{
++	static struct hakios_net_link link = {
++		.name = "Peach PCIe", .wireless = true, .transmit = peach_station_tx,
++	};
++	static struct hakios_sta_ops station = {
++		.power = peach_station_power, .scan = peach_station_scan, .heard = peach_station_heard,
++		.join = peach_station_join, .leave = peach_station_leave_request, .state = peach_station_status,
++		.channels = peach_station_channels,
++	};
++	struct nw_wifi_status status;
++	static const uint8_t zero[6];
++	nw_wifi_status_get(&status);
++	if ((status.mac[0] & 1) || !memcmp(status.mac, zero, sizeof(zero)))
++		return false;
++	memcpy(link.address, status.mac, sizeof(link.address));
++#ifdef XUANYUAN_WIFI_ACK_LEASE30
++	memcpy(lease30_mac, status.mac, sizeof(lease30_mac));
++#endif
++	memcpy(station.address, status.mac, sizeof(station.address));
++	os_atomic_store(&peach_station_on, 1, release);
++	hakios_sta_attach(&station);
++	if (!hakios_sta_present())
++		return false;
++	if (!hakios_net_attach(&link)) {
++		os_atomic_store(&peach_stop_requested, 1, release);
++		hakios_sta_attach(NULL);
++		return false;
++	}
++	return true;
++}
++
++void
++xuanyuan_wifi_quiesce(void)
++{
++	os_atomic_store(&peach_stop_requested, 1, release);
++	const uint64_t deadline = peach_now() + 500;
++	while (os_atomic_load(&peach_dma_active, acquire) && peach_now() < deadline)
++		peach_sleep(1);
++	if (os_atomic_load(&peach_dma_active, acquire)) {
++		uint32_t command;
++		if (!peach_cfg_read(4, 2, &command))
++			peach_cfg_write(4, 2, command & ~4u);
++		hakios_tl("XWIFI EFI stopped DMA after worker timeout\n");
++	}
++}
++
++static void
++peach_run(void)
++{
++	static const struct lx_platform platform = {
++		peach_now, peach_sleep, peach_poll, peach_log, peach_halt, peach_alloc, peach_free,
++		peach_dma_alloc, peach_dma_free, peach_dma_map, peach_dma_sync, peach_fw,
++	};
++	static struct nw_board board;
++	DTEntry chosen;
++	const void *raw;
++	unsigned len;
++	struct xuanyuan_wifi_handoff info = {0};
++	hakios_tl("XWIFI worker entered\n");
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "xuanyuan-wifi", &raw, &len) != kSuccess ||
++	    (len != sizeof(info) && len != offsetof(struct xuanyuan_wifi_handoff, smmu_context))) {
++		hakios_tl("XWIFI worker missing handoff\n");
++		return;
++	}
++	memcpy(&info, raw, len);
++	if (info.bar < 0x40300000 || info.bar > 0x43f00000 || info.bar_size < 0x100000 ||
++	    info.bar_size > 0x2000000 || (info.bar_size & (info.bar_size - 1)) ||
++	    (info.bar & (info.bar_size - 1)) || info.bar + info.bar_size > 0x44000000 ||
++	    info.dma < 0x80000000 || info.dma_size != XUANYUAN_WIFI_DMA_SIZE ||
++	    (info.dma & 0x1fffff) || info.dma > 0x100000000ULL - info.dma_size) {
++		hakios_tl("XWIFI invalid handoff bar=%llx size=%llx dma=%llx len=%llx\n",
++		    info.bar, info.bar_size, info.dma, info.dma_size);
++		return;
++	}
++
++	peach_config = ml_io_map_unmappable(0x40100000, PAGE_SIZE, VM_WIMG_IO);
++	board.bar = (void *)ml_io_map_unmappable(info.bar, info.bar_size, VM_WIMG_IO);
++	uint8_t *dma = (void *)ml_io_map_unmappable(info.dma, info.dma_size, VM_WIMG_WCOMB);
++	hakios_tl("XWIFI mapped config=%d bar=%d dma=%d\n", !!peach_config, !!board.bar, !!dma);
++	if (!peach_config || !board.bar || !dma || pw_dma_init(&peach_dma, dma, info.dma, info.dma_size)) {
++		hakios_tl("XWIFI map result config=%d bar=%d dma=%d\n", !!peach_config, !!board.bar, !!dma);
++		return;
++	}
++	uint32_t id = 0, cap = 0, command = 0;
++	if (peach_cfg_read(0, 4, &id) || id != 0x110e17cb ||
++	    peach_cfg_read(4, 2, &command) || (command & 4) || peach_cfg_read(0x34, 1, &cap)) {
++		hakios_tl("XWIFI config id=%x command=%x cap=%x\n", id, command, cap);
++		return;
++	}
++	for (unsigned i = 0; i < 48 && cap >= 0x40 && cap <= 0xfc; ++i) {
++		uint32_t header;
++		if (peach_cfg_read(cap & ~3u, 4, &header))
++			return;
++		if ((header & 255) == 5)
++			board.msi_cap = cap & ~3u;
++		if ((header & 255) == 0x10)
++			peach_pcie = cap & ~3u;
++		cap = (header >> 8) & 0xff;
++	}
++	if (!board.msi_cap || !peach_pcie) {
++		hakios_tl("XWIFI caps msi=%x pcie=%x\n", board.msi_cap, peach_pcie);
++		return;
++	}
++	/* Check the bundled AMSS image before enabling bus mastering. */
++	const uint8_t *image;
++	size_t size;
++	if (peach_fw("amss.bin", &image, &size) || size != 6930496)
++		return;
++	board.bar_len = info.bar_size;
++	board.device_id = 0x110e;
++	board.irq_base = 1;
++	board.cfg_read = peach_cfg_read;
++	board.cfg_write = peach_cfg_write;
++	board.msi_target = peach_msi;
++	board.map_phys = peach_map;
++	hakios_tl("XWIFI XNU driver start\n");
++	peach_transport_init(info.smmu_context);
++	os_atomic_store(&peach_dma_active, 1, release);
++	if (os_atomic_load(&peach_stop_requested, acquire)) {
++		os_atomic_store(&peach_dma_active, 0, release);
++		return;
++	}
++	peach_cfg_write(4, 2, command | 6);
++	peach_scan_completion = EINPROGRESS;
++	static const struct nw_wifi_events events = {
++		.scan_done = peach_scan_done, .connect_done = peach_join_done,
++		.link_lost = peach_link_lost, .rx = peach_station_rx,
++	};
++	nw_wifi_set_events(&events);
++	int error = nw_wifi_start(&platform, &board);
++	const uint64_t deadline = peach_now() + 30000;
++	uint32_t stage = 0;
++	if (!error) {
++		while (peach_now() < deadline && !nw_wifi_stats.last_err &&
++		    peach_scan_completion == EINPROGRESS && !os_atomic_load(&peach_stop_requested, acquire)) {
++			int moved = nw_wifi_step();
++			if (stage != nw_wifi_stats.stage) {
++				stage = nw_wifi_stats.stage;
++				hakios_tl("XWIFI XNU stage=%u error=%d\n", stage, nw_wifi_stats.last_err);
++			}
++			if (!PEACH_BUSY_STEP || !moved)
++				peach_sleep(1);
++		}
++	}
++	hakios_tl("XWIFI XNU result start=%d stage=%u scans=%u networks=%u error=%d\n",
++	    error, nw_wifi_stats.stage, nw_wifi_stats.scans, nw_wifi_stats.bss_seen, nw_wifi_stats.last_err);
++	if (!error && nw_wifi_stats.last_err)
++		peach_report_mhi(&board);
++	if (!error && !nw_wifi_stats.last_err && !peach_scan_completion &&
++	    !os_atomic_load(&peach_stop_requested, acquire)) {
++		bool attached = peach_station_attach();
++		hakios_tl("XWIFI Apple80211 attached=%u\n", attached);
++		uint64_t scan_started = 0;
++		while (attached && !os_atomic_load(&peach_stop_requested, acquire)) {
++			unsigned state = os_atomic_load(&peach_scan_state, acquire);
++#ifdef PEACH_CONNECTED_SCAN_CACHE
++			if (state == PEACH_SCAN_QUEUED && os_atomic_load(&peach_link_up, acquire)) {
++				peach_scan_error = 0;
++				hakios_tl("XWIFI Apple80211 scan cached link=1 t=%llu\n",
++				    (unsigned long long)peach_now());
++				os_atomic_store(&peach_scan_state, PEACH_SCAN_DONE, release);
++				state = PEACH_SCAN_DONE;
++			}
++#endif
++			if (state == PEACH_SCAN_QUEUED) {
++				scan_started = peach_now();
++				peach_scan_completion = EINPROGRESS;
++				nw_wifi_stats.last_err = 0;
++				peach_scan_error = nw_wifi_scan(NULL, 0);
++				os_atomic_store(&peach_scan_state, PEACH_SCAN_RUNNING, release);
++				state = PEACH_SCAN_RUNNING;
++				hakios_tl("XWIFI Apple80211 scan queued=%d link=%u t=%llu\n", peach_scan_error, os_atomic_load(&peach_link_up, acquire), (unsigned long long)peach_now());
++			}
++			bool leaving = os_atomic_load(&peach_leave_pending, acquire);
++			if (leaving)
++				nw_wifi_disconnect();
++			int moved = nw_wifi_step();
++			if (leaving) {
++				peach_link_set(false);
++				os_atomic_store(&peach_leave_pending, 0, release);
++			}
++			if (state == PEACH_SCAN_RUNNING &&
++			    (peach_scan_completion != EINPROGRESS || nw_wifi_stats.last_err || peach_scan_error)) {
++				if (!peach_scan_error)
++					peach_scan_error = nw_wifi_stats.last_err ? EIO : peach_scan_completion;
++				if (!peach_scan_error)
++					peach_collect_scan(scan_started);
++				hakios_tl("XWIFI Apple80211 scan completed error=%d\n", peach_scan_error);
++				os_atomic_store(&peach_scan_state, PEACH_SCAN_DONE, release);
++			}
++			if (PEACH_BUSY_STEP && moved)
++				continue;
++			peach_sleep(moved || state == PEACH_SCAN_RUNNING ||
++			    os_atomic_load(&peach_join_result, acquire) == EINPROGRESS ? 1 : 4);
++		}
++	}
++	hakios_tl("XWIFI en0 frames tx=%u rx=%u\n", os_atomic_load(&peach_tx_frames, relaxed),
++	    os_atomic_load(&peach_rx_frames, relaxed));
++	peach_transport_sample("before-dma-stop", peach_now());
++	peach_cfg_write(4, 2, command & ~4u);
++	os_atomic_store(&peach_dma_active, 0, release);
++	/* EFI resets the endpoint before releasing the reserved DMA arena. */
++}
++
++static void
++peach_worker(__unused void *arg, __unused wait_result_t result)
++{
++	peach_run();
++	thread_terminate(current_thread());
++}
++
++static void
++peach_launch(__unused thread_call_param_t a, __unused thread_call_param_t b)
++{
++	thread_t worker;
++	kern_return_t error = kernel_thread_start(peach_worker, NULL, &worker);
++	hakios_tl("XWIFI worker launch=%d\n", error);
++	if (error == KERN_SUCCESS)
++		thread_deallocate(worker);
++}
++
++static void
++xuanyuan_wifi_init(void)
++{
++	DTEntry chosen;
++	const void *value;
++	unsigned length;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "xuanyuan-wifi", &value, &length) != kSuccess)
++		return;
++	hakios_tl("XWIFI XNU handoff property bytes=%u\n", length);
++	thread_call_t work = thread_call_allocate(peach_launch, NULL);
++	if (work) {
++		uint64_t deadline;
++		clock_interval_to_deadline(12, 1000000000, &deadline);
++		thread_call_enter_delayed(work, deadline);
++	}
++}
+--- a/xnu/files/osfmk/arm64/loader_return.c
++++ b/xnu/files/osfmk/arm64/loader_return.c
+@@ -441,6 +441,8 @@
+ 	if (!as_panic) {
+ 		extern void hakios_s3910_stop(void);
+ 		hakios_s3910_stop();
++		extern void xuanyuan_wifi_quiesce(void);
++		xuanyuan_wifi_quiesce();
+ 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+ 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+ 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */

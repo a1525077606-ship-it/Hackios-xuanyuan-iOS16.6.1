@@ -1,0 +1,997 @@
+--- a/drivers/input/hakios.input.c
++++ b/drivers/input/hakios.input.c
+@@ -272,6 +272,10 @@
+ 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+ };
+ 
++#define XUANYUAN_TOUCH_RAW_HID 1
++#include "xuanyuan/s3910-protocol.inc"
++#include "xuanyuan/s3910-hakios.inc"
++
+ void
+ hakios_input_init(void)
+ {
+@@ -284,6 +288,7 @@
+ 	hakios_cpufreq_init();
+ 	hakios_virtio_input_init();
+ 	hakios_goodix_init();
++	hakios_s3910_init();
+ 	hakios_buttons_init();
+ 	hakios_battery_init();
+ 	hakios_ufs_init();
+--- /dev/null
++++ b/drivers/input/xuanyuan/S3910.h
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef PAGANI_S3910_H
++#define PAGANI_S3910_H
++#include <stddef.h>
++#include <stdint.h>
++#include "XuanyuanTcmLayout.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define S3910_CONTACTS 10
++#define S3910_PAYLOAD_MAX 512
++struct s3910_contact { uint16_t x, y; uint8_t active; };
++struct s3910_frame { struct s3910_contact contact[S3910_CONTACTS]; };
++struct s3910_bus {
++    void *context;
++    int (*read)(void *, uint8_t *, size_t);
++    int (*write)(void *, const uint8_t *, size_t);
++    void (*sleep_ms)(void *, unsigned);
++};
++struct s3910 {
++    struct s3910_bus bus;
++    struct xtcm_layout layout;
++    unsigned max_objects;
++    uint16_t max_x, max_y, config_size, max_write, max_read;
++    uint8_t mode, code, ready, crc, version, sequence;
++    uint16_t length;
++    uint8_t command;
++    const char *stage;
++    uint32_t detail;
++    uint8_t payload[S3910_PAYLOAD_MAX];
++#if XUANYUAN_TOUCH_RAW_TRACE || XUANYUAN_TOUCH_RAW_HID
++    uint8_t raw[1664];
++#endif
++};
++// The S3910 firmware remains on the controller; this path never erases or flashes it.
++int s3910_start(struct s3910 *);
++// 1 = complete frame, 0 = other report/idle, negative = protocol/transport failure.
++int s3910_poll(struct s3910 *, struct s3910_frame *);
++int s3910_decode(const uint8_t *, size_t, uint16_t, uint16_t, struct s3910_frame *);
++// Objects a contact report lists with any classification but "none" (fingers, gloves and the palms decode drops); 0 for a
++// malformed report.
++unsigned s3910_objects(const uint8_t *, size_t);
++void s3910_hid_report(const struct s3910_frame *, const struct s3910_frame *, uint8_t report[62]);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/drivers/input/xuanyuan/XuanyuanBitbangSpi.h
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Bounded mode-0/MSB-first fallback. Board ownership, pinmux and power are external.
++#ifndef XUANYUAN_BITBANG_SPI_H
++#define XUANYUAN_BITBANG_SPI_H
++#include <stddef.h>
++#include <stdint.h>
++struct xuanyuan_bitbang_spi {
++    void *context;
++    void (*output)(void *, unsigned pin, unsigned high);
++    unsigned (*input)(void *, unsigned pin);
++    void (*delay_us)(void *, unsigned);
++};
++enum { XBB_MISO = 32, XBB_MOSI = 33, XBB_CLK = 34, XBB_CS = 35, XBB_MAX = 519 };
++static inline int xuanyuan_bitbang_transfer(const struct xuanyuan_bitbang_spi *bus,
++                                           const uint8_t *tx, uint8_t *rx, size_t size)
++{
++    if (!bus || !bus->output || !bus->input || !bus->delay_us || !size || size > XBB_MAX)
++        return -22;
++    bus->output(bus->context, XBB_CLK, 0);
++    bus->output(bus->context, XBB_CS, 0);
++    bus->delay_us(bus->context, 25);
++    for (size_t i = 0; i < size; ++i) {
++        const uint8_t sent = tx ? tx[i] : 0xff;
++        uint8_t received = 0;
++        for (unsigned bit = 0; bit < 8; ++bit) {
++            bus->output(bus->context, XBB_MOSI, (sent >> (7 - bit)) & 1);
++            bus->delay_us(bus->context, 2);
++            bus->output(bus->context, XBB_CLK, 1);
++            received = (uint8_t)(((unsigned)received << 1) | (bus->input(bus->context, XBB_MISO) & 1));
++            bus->delay_us(bus->context, 2);
++            bus->output(bus->context, XBB_CLK, 0);
++        }
++        if (rx) rx[i] = received;
++    }
++    bus->delay_us(bus->context, 25);
++    bus->output(bus->context, XBB_CS, 1);
++    // MiCode TouchComm v1 requires at least 100 us before a continued read.
++    bus->delay_us(bus->context, 150);
++    return 0;
++}
++#endif
+--- /dev/null
++++ b/drivers/input/xuanyuan/XuanyuanRawTouch.h
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// S3910 THP matrix measured on xuanyuan. Coordinates are in units of 1/256 node.
++#ifndef XUANYUAN_RAW_TOUCH_H
++#define XUANYUAN_RAW_TOUCH_H
++#include <stddef.h>
++#include <stdint.h>
++
++enum { XRAW_BYTES = 1664, XRAW_ROWS = 17, XRAW_COLS = 38, XRAW_MATRIX = 64 };
++struct xuanyuan_raw_point { unsigned row, col, strength; };
++
++static inline uint32_t xraw_u32(const uint8_t *p)
++{
++    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static inline int xraw_node(const uint8_t *frame, unsigned index)
++{
++    const uint8_t *p = frame + XRAW_MATRIX + index * 2;
++    const int value = p[0] | p[1] << 8;
++    return value < 32768 ? value : value - 65536;
++}
++
++// -1: malformed frame, 0: no coherent contact, 1: one contact.
++static inline int xuanyuan_raw_point_decode(const uint8_t *frame, size_t length, int held,
++                                           struct xuanyuan_raw_point *point)
++{
++    if (!frame || !point || length != XRAW_BYTES || frame[0] != 0xa5 || frame[1] != 0x5a ||
++        frame[48] != XRAW_COLS || frame[49] != XRAW_ROWS ||
++        xraw_u32(frame + 8) != XRAW_BYTES / 4 - 5 ||
++        xraw_u32(frame + 4) != ~xraw_u32(frame + 12) ||
++        xraw_u32(frame + 8) != ~xraw_u32(frame + 16)) return -1;
++
++    unsigned peak_index = 0;
++    int peak = 0;
++    for (unsigned i = 0; i < XRAW_ROWS * XRAW_COLS; ++i) {
++        const int value = xraw_node(frame, i);
++        if (value > peak) { peak_index = i; peak = value; }
++    }
++    if (peak < (held ? 45 : 70) || peak > 4096) return 0;
++
++    const int peak_row = (int)(peak_index / XRAW_COLS);
++    const int peak_col = (int)(peak_index % XRAW_COLS);
++    unsigned weight = 0, row_sum = 0, col_sum = 0, neighbors = 0;
++    for (int row = peak_row - 2; row <= peak_row + 2; ++row) {
++        if (row < 0 || row >= XRAW_ROWS) continue;
++        for (int col = peak_col - 2; col <= peak_col + 2; ++col) {
++            if (col < 0 || col >= XRAW_COLS) continue;
++            const int value = xraw_node(frame, (unsigned)(row * XRAW_COLS + col));
++            if (value <= 35) continue;
++            const unsigned contribution = (unsigned)(value - 35);
++            weight += contribution;
++            row_sum += (unsigned)row * contribution;
++            col_sum += (unsigned)col * contribution;
++            ++neighbors;
++        }
++    }
++    if (neighbors < 2) return 0;
++    point->row = (row_sum * 256 + weight / 2) / weight;
++    point->col = (col_sum * 256 + weight / 2) / weight;
++    point->strength = (unsigned)peak;
++    return 1;
++}
++#endif
+--- /dev/null
++++ b/drivers/input/xuanyuan/XuanyuanTcmLayout.h
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// A bounded decoder for the standard TouchComm configuration returned by S3910.
++#ifndef XUANYUAN_TCM_LAYOUT_H
++#define XUANYUAN_TCM_LAYOUT_H
++#include <stddef.h>
++#include <stdint.h>
++
++struct xtcm_field { unsigned offset, width; };
++struct xtcm_layout {
++    unsigned prefix, stride, suffix, max_objects, active_only;
++    struct xtcm_field count, object[4]; // index, classification, X, Y
++};
++
++static inline int xtcm_compile_layout(const uint8_t *bytes, size_t length, unsigned max_objects,
++                                      struct xtcm_layout *out)
++{
++    struct xtcm_layout layout = {0, 0, 0, 0, 0, {0, 0}, {{0, 0}}};
++    if (!bytes || !out || !length || length > 512 || !max_objects || max_objects > 10) return -71;
++    layout.max_objects = max_objects;
++    unsigned phase = 0;
++    for (size_t i = 0; i < length;) {
++        const unsigned code = bytes[i++];
++        if (code == 0) {
++            if (phase != 2 || !layout.stride || !layout.object[1].width ||
++                !layout.object[2].width || !layout.object[3].width ||
++                (layout.active_only && !layout.object[0].width)) return -71;
++            *out = layout;
++            return 0;
++        }
++        if (code == 1 || code == 2) {
++            if (phase) return -71;
++            layout.active_only = code == 1;
++            phase = 1;
++            continue;
++        }
++        if (code == 3) {
++            if (phase != 1) return -71;
++            phase = 2;
++            continue;
++        }
++        unsigned *bits = phase == 0 ? &layout.prefix : phase == 1 ? &layout.stride : &layout.suffix;
++        if (code == 4) {
++            // A repeated or trailing pad is static only with an aligned start.
++            if ((phase == 1 && (layout.prefix & 7)) ||
++                (phase == 2 && ((layout.prefix | layout.stride) & 7))) return -71;
++            *bits = (*bits + 7) & ~7u;
++            continue;
++        }
++        if (i == length || !((code >= 5 && code <= 0x1e) || code == 0x24 || code == 0x86)) return -71;
++        const unsigned width = bytes[i++];
++        if (!width || width > 128 || *bits + width > 4096) return -71;
++        if (code >= 6 && code <= 9) {
++            struct xtcm_field *field = &layout.object[code - 6];
++            if (phase != 1 || field->width || width > (code < 8 ? 8u : 16u)) return -71;
++            field->offset = *bits;
++            field->width = width;
++        } else if (code == 0x18) {
++            if (phase || layout.count.width || width > 8) return -71;
++            layout.count.offset = *bits;
++            layout.count.width = width;
++        }
++        *bits += width;
++    }
++    return -71;
++}
++
++static inline unsigned xtcm_extract_bits(const uint8_t *data, unsigned offset, unsigned width)
++{
++    unsigned value = 0;
++    for (unsigned bit = 0; bit < width; ++bit)
++        value |= (unsigned)((data[(offset + bit) / 8] >> ((offset + bit) % 8)) & 1) << bit;
++    return value;
++}
++
++static inline int xtcm_layout_count(const struct xtcm_layout *layout, const uint8_t *data, size_t length)
++{
++    if (!data || length > 512 || !layout->stride) return -71;
++    const unsigned total = (unsigned)length * 8;
++    const unsigned fixed = layout->prefix + layout->suffix;
++    if (total < fixed) return -71;
++    unsigned count = layout->max_objects;
++    if (layout->active_only)
++        count = layout->count.width ? xtcm_extract_bits(data, layout->count.offset, layout->count.width) :
++                (total - fixed) / layout->stride;
++    const unsigned used = fixed + count * layout->stride;
++    if (count > layout->max_objects || used > total || total - used >= 8) return -71;
++    return (int)count;
++}
++#endif
+--- /dev/null
++++ b/drivers/input/xuanyuan/s3910-hakios.inc
+@@ -0,0 +1,416 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* xuanyuan board wiring, ported from scripts/XuanyuanPhysicalTouch.inc. */
++#include <arm/machine_routines.h>
++#include <pexpert/device_tree.h>
++#include <vm/memory_types.h>
++#include "S3910.h"
++#include "XuanyuanBitbangSpi.h"
++#include "XuanyuanRawTouch.h"
++extern void IOSleep(unsigned);
++extern void IODelay(unsigned);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
++#if XUANYUAN_A830_S10
++extern volatile uint32_t pagani_input_touch_events;
++#endif
++
++static struct {
++	vm_offset_t spi, control;
++	uint32_t saved_cfg[6], saved_output[6];
++	unsigned configured, polls, errors, raw_reads, downs, moves, ups;
++	int init_status;
++	struct s3910 controller;
++	struct s3910_frame active;
++	uint64_t raw_deadline;
++	thread_call_t call;
++	bool stopped, initialized, standard_seen;
++} s3910_touch;
++#if XUANYUAN_TOUCH_NORMAL_SENSING
++static uint64_t s3910_next_rearm;
++static unsigned s3910_rearm_attempts;
++#endif
++#if XUANYUAN_TOUCH_TRANSPORT_TIMING
++static struct {
++	uint64_t spi_ticks, bytes, calls, last_poll;
++	unsigned reports, standard, raw, idle, errors, attention_reads;
++	unsigned timeout_ups, report_ups;
++} s3910_timing;
++
++static uint64_t
++s3910_timing_us(uint64_t ticks)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(ticks, &ns);
++	return ns / 1000;
++}
++
++static void
++s3910_record_report(uint64_t start, uint64_t interval, uint64_t spi_start,
++    uint64_t bytes_start, uint64_t calls_start, unsigned code, unsigned length, bool attention)
++{
++	const uint64_t elapsed = mach_absolute_time() - start;
++	const uint64_t spi = s3910_timing.spi_ticks - spi_start;
++	const unsigned report = ++s3910_timing.reports;
++
++	if (report <= 8 || report % 16 == 0) {
++		hakios_tl("XTOUCH transport n=%u code=%x payload=%u attn=%u bytes=%llu reads=%llu spi_us=%llu total_us=%llu poll_gap_us=%llu\n",
++		    report, code, length, (unsigned)attention, s3910_timing.bytes - bytes_start,
++		    s3910_timing.calls - calls_start, s3910_timing_us(spi),
++		    s3910_timing_us(elapsed), s3910_timing_us(interval));
++	}
++}
++#endif
++
++static const unsigned s3910_pins[] = {32, 33, 34, 35, 161, 162};
++
++static uint32_t
++s3910_mmio_read(void *context, uint32_t offset)
++{
++	uint32_t value = *(volatile uint32_t *)((uintptr_t)context + offset);
++	__asm__ volatile("dmb sy" ::: "memory");
++	return value;
++}
++
++static void
++s3910_mmio_write(void *context, uint32_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)((uintptr_t)context + offset) = value;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static volatile uint32_t *
++s3910_gpio(unsigned pin)
++{
++	return (volatile uint32_t *)(pin < 36 ? s3910_touch.spi + (pin - 32) * 0x1000 :
++	    s3910_touch.control + (pin - 160) * 0x1000);
++}
++
++static void
++s3910_output(__unused void *context, unsigned pin, unsigned high)
++{
++	s3910_mmio_write((void *)s3910_gpio(pin), 4, high ? 2 : 0);
++}
++
++static unsigned
++s3910_input(__unused void *context, unsigned pin)
++{
++	return s3910_mmio_read((void *)s3910_gpio(pin), 4) & 1;
++}
++
++static void s3910_wait_us(__unused void *context, unsigned us) { IODelay(us); }
++static void s3910_wait_ms(__unused void *context, unsigned ms) { IOSleep(ms); }
++
++static const struct xuanyuan_bitbang_spi s3910_spi = {
++	NULL, s3910_output, s3910_input, s3910_wait_us,
++};
++
++static int
++s3910_spi_read(__unused void *context, uint8_t *data, size_t size)
++{
++#if XUANYUAN_TOUCH_TRANSPORT_TIMING
++	const uint64_t began = mach_absolute_time();
++	const int rc = xuanyuan_bitbang_transfer(&s3910_spi, NULL, data, size);
++	s3910_timing.spi_ticks += mach_absolute_time() - began;
++	s3910_timing.bytes += size;
++	s3910_timing.calls++;
++	return rc;
++#else
++	return xuanyuan_bitbang_transfer(&s3910_spi, NULL, data, size);
++#endif
++}
++
++static int
++s3910_spi_write(__unused void *context, const uint8_t *data, size_t size)
++{
++	return xuanyuan_bitbang_transfer(&s3910_spi, data, NULL, size);
++}
++
++static void
++s3910_publish(const struct s3910_frame *frame)
++{
++#if XUANYUAN_A830_S10
++	bool touched = false;
++#endif
++	for (unsigned id = 0; id < S3910_CONTACTS; id++) {
++		const struct s3910_contact *next = &frame->contact[id];
++		const struct s3910_contact *old = &s3910_touch.active.contact[id];
++		unsigned type, x, y;
++		if (next->active) {
++			if (old->active && old->x == next->x && old->y == next->y) {
++				continue;
++			}
++			type = old->active ? HAKIOS_TOUCH_MOVE : HAKIOS_TOUCH_DOWN;
++			x = (uint32_t)next->x * 65535 / 32767;
++			y = (uint32_t)next->y * 65535 / 32767;
++		} else if (old->active) {
++			type = HAKIOS_TOUCH_UP;
++			x = (uint32_t)old->x * 65535 / 32767;
++			y = (uint32_t)old->y * 65535 / 32767;
++		} else {
++			continue;
++		}
++		hakios_touch_post(type, id, x, y);
++#if XUANYUAN_A830_S10
++		touched |= next->active;
++#endif
++		if (type == HAKIOS_TOUCH_MOVE) {
++			s3910_touch.moves++;
++		} else {
++			if (type == HAKIOS_TOUCH_DOWN) {
++				s3910_touch.downs++;
++			} else {
++				s3910_touch.ups++;
++			}
++			hakios_tl("XTOUCH %s id=%u x=%u y=%u down=%u move=%u up=%u\n",
++			    type == HAKIOS_TOUCH_DOWN ? "down" : "up", id, x, y,
++			    s3910_touch.downs, s3910_touch.moves, s3910_touch.ups);
++		}
++	}
++#if XUANYUAN_A830_S10
++	if (touched) {
++		__atomic_fetch_add(&pagani_input_touch_events, 1, __ATOMIC_RELAXED);
++	}
++#endif
++	s3910_touch.active = *frame;
++}
++
++static void
++s3910_raw_release(void)
++{
++	if (s3910_touch.raw_deadline) {
++		s3910_touch.raw_deadline = 0;
++		s3910_publish(&(struct s3910_frame){0});
++	}
++}
++
++static void
++s3910_raw_report(void)
++{
++	struct xuanyuan_raw_point point;
++	struct s3910 *controller = &s3910_touch.controller;
++	int rc = xuanyuan_raw_point_decode(controller->raw, controller->length,
++	    s3910_touch.raw_deadline != 0, &point);
++	if (rc <= 0) {
++		if (rc == 0) {
++#if XUANYUAN_TOUCH_TRANSPORT_TIMING
++			if (s3910_touch.raw_deadline) s3910_timing.report_ups++;
++#endif
++			s3910_raw_release();
++		}
++		return;
++	}
++	clock_interval_to_deadline(220, 1000000, &s3910_touch.raw_deadline);
++	struct s3910_frame frame = {0};
++	frame.contact[0].active = 1;
++	frame.contact[0].x = (point.row + 128) * 32767 / (XRAW_ROWS * 256);
++	frame.contact[0].y = (point.col + 128) * 32767 / (XRAW_COLS * 256);
++	s3910_publish(&frame);
++}
++
++static void
++s3910_cleanup(void)
++{
++	s3910_publish(&(struct s3910_frame){0});
++	for (unsigned i = 0; i < s3910_touch.configured; i++) {
++		unsigned pin = s3910_pins[i];
++		s3910_output(NULL, pin, s3910_touch.saved_output[i] != 0);
++		s3910_mmio_write((void *)s3910_gpio(pin), 0, s3910_touch.saved_cfg[i]);
++	}
++	s3910_touch.configured = 0;
++	if (s3910_touch.spi) {
++		ml_io_unmap(s3910_touch.spi, 0x4000);
++		hakios_tl("XTOUCH entering GPIO map\n");
++	s3910_touch.spi = 0;
++	}
++	if (s3910_touch.control) {
++		ml_io_unmap(s3910_touch.control, 0x4000);
++		s3910_touch.control = 0;
++	}
++
++}
++
++static int
++s3910_init_board(void)
++{
++	s3910_touch.spi = ml_io_map_unmappable(0xf120000, 0x4000, VM_WIMG_IO);
++	s3910_touch.control = ml_io_map_unmappable(0xf1a0000, 0x4000, VM_WIMG_IO);
++	if (!s3910_touch.spi || !s3910_touch.control) {
++		return -12;
++	}
++	for (unsigned i = 0; i < sizeof(s3910_pins) / sizeof(s3910_pins[0]); i++) {
++		unsigned pin = s3910_pins[i];
++		s3910_touch.saved_cfg[i] = s3910_mmio_read((void *)s3910_gpio(pin), 0);
++		s3910_touch.saved_output[i] = s3910_mmio_read((void *)s3910_gpio(pin), 4) & 2;
++	}
++	hakios_tl("XTOUCH EFI completed both rail requests\n");
++	for (unsigned i = 0; i < sizeof(s3910_pins) / sizeof(s3910_pins[0]); i++) {
++		unsigned pin = s3910_pins[i];
++		bool output = pin == 33 || pin == 34 || pin == 35 || pin == 161;
++		uint32_t saved = s3910_touch.saved_cfg[i];
++		uint32_t cfg = (saved & ~0x3ffu) | ((saved & (1u << 11)) ? 1u << 12 : 0) |
++		    (2u << 6) | (output ? 1u << 9 : 0);
++		s3910_output(NULL, pin, pin == 35 || pin == 161 || pin == 33);
++		s3910_mmio_write((void *)s3910_gpio(pin), 0, cfg);
++		s3910_touch.configured++;
++		if ((s3910_mmio_read((void *)s3910_gpio(pin), 0) & 0x13ff) != (cfg & 0x13ff)) {
++			return -5;
++		}
++	}
++	hakios_tl("XTOUCH GPIO mux verified, resetting controller\n");
++	s3910_output(NULL, 161, 0);
++	IOSleep(10);
++	s3910_output(NULL, 161, 1);
++	IOSleep(200);
++	s3910_touch.controller.bus = (struct s3910_bus){NULL, s3910_spi_read, s3910_spi_write, s3910_wait_ms};
++	int rc = s3910_start(&s3910_touch.controller);
++	hakios_tl("XTOUCH protocol rc=%d version=%u stage=%s detail=%x max=%u,%u\n", rc,
++	    s3910_touch.controller.version, s3910_touch.controller.stage ?: "none",
++	    s3910_touch.controller.detail, s3910_touch.controller.max_x, s3910_touch.controller.max_y);
++	return rc;
++}
++
++static void
++s3910_schedule(unsigned milliseconds)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(milliseconds, 1000000, &deadline);
++	thread_call_enter_delayed(s3910_touch.call, deadline);
++}
++
++static void
++s3910_poll_task(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	if (__atomic_load_n(&s3910_touch.stopped, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	if (!s3910_touch.initialized) {
++		hakios_tl("XTOUCH first timer callback\n");
++		s3910_touch.init_status = s3910_init_board();
++		if (s3910_touch.init_status) {
++			hakios_tl("XTOUCH initialization failed\n");
++			s3910_cleanup();
++			return;
++		}
++		s3910_touch.initialized = true;
++#if XUANYUAN_TOUCH_NORMAL_SENSING
++		clock_interval_to_deadline(4, 1000000000, &s3910_next_rearm);
++#endif
++		hakios_tl("XTOUCH ready physical S3910 queue=/dev/hakios-touch\n");
++	}
++	if (s3910_touch.raw_deadline && mach_absolute_time() >= s3910_touch.raw_deadline) {
++#if XUANYUAN_TOUCH_TRANSPORT_TIMING
++		s3910_timing.timeout_ups++;
++#endif
++		s3910_raw_release();
++	}
++#if XUANYUAN_TOUCH_TRANSPORT_TIMING
++	const uint64_t poll_start = mach_absolute_time();
++	const uint64_t interval = s3910_timing.last_poll ? poll_start - s3910_timing.last_poll : 0;
++	s3910_timing.last_poll = poll_start;
++#endif
++	const bool attention = !s3910_input(NULL, 162);
++	if (attention || s3910_touch.polls % 8 == 0) {
++		struct s3910 *controller = &s3910_touch.controller;
++		struct s3910_frame frame = {0};
++#if XUANYUAN_TOUCH_TRANSPORT_TIMING
++		const uint64_t spi_start = s3910_timing.spi_ticks;
++		const uint64_t bytes_start = s3910_timing.bytes;
++		const uint64_t calls_start = s3910_timing.calls;
++#endif
++		int rc = s3910_poll(controller, &frame);
++#if XUANYUAN_TOUCH_TRANSPORT_TIMING
++		if (attention) s3910_timing.attention_reads++;
++		if (rc == 1) s3910_timing.standard++;
++		else if (rc == 0 && controller->code == 0xc0) s3910_timing.raw++;
++		else if (rc == 0) s3910_timing.idle++;
++		else if (attention) s3910_timing.errors++;
++#endif
++		if (rc < 0) {
++			bool idle = !attention && rc == -71 && controller->stage &&
++			    !strcmp(controller->stage, "header") &&
++			    (controller->detail == UINT32_MAX || !controller->detail);
++			if (!idle) {
++				hakios_tl("XTOUCH poll rc=%d stage=%s detail=%x\n", rc,
++				    controller->stage ?: "none", controller->detail);
++				if (++s3910_touch.errors >= 3 || !controller->ready) {
++					s3910_cleanup();
++					return;
++				}
++			}
++		} else {
++			s3910_touch.errors = 0;
++			if (rc == 1) {
++				s3910_raw_release();
++				s3910_touch.standard_seen = true;
++				s3910_publish(&frame);
++#if XUANYUAN_TOUCH_TRANSPORT_TIMING
++				s3910_record_report(poll_start, interval, spi_start, bytes_start, calls_start,
++				    controller->code, controller->length, attention);
++#endif
++			} else if (controller->code == 0xc0 && !s3910_touch.standard_seen) {
++				s3910_touch.raw_reads++;
++				s3910_raw_report();
++#if XUANYUAN_TOUCH_TRANSPORT_TIMING
++				s3910_record_report(poll_start, interval, spi_start, bytes_start, calls_start,
++				    controller->code, controller->length, attention);
++#endif
++			}
++		}
++	}
++	s3910_touch.polls++;
++#if XUANYUAN_TOUCH_NORMAL_SENSING
++	if (!s3910_touch.standard_seen && !s3910_touch.raw_deadline && s3910_touch.raw_reads >= 3 &&
++	    s3910_rearm_attempts < 3 && mach_absolute_time() >= s3910_next_rearm &&
++	    !__atomic_load_n(&s3910_touch.stopped, __ATOMIC_ACQUIRE)) {
++		s3910_rearm_attempts++;
++		hakios_tl("XTOUCH re-arm normal reporting attempt=%u\n", s3910_rearm_attempts);
++		if (s3910_arm_normal_reports(&s3910_touch.controller) == -104) {
++			s3910_cleanup();
++			return;
++		}
++		clock_interval_to_deadline(4, 1000000000, &s3910_next_rearm);
++	}
++#endif
++	if (!__atomic_load_n(&s3910_touch.stopped, __ATOMIC_ACQUIRE)) {
++		s3910_schedule(8);
++	}
++}
++
++static void
++hakios_s3910_init(void)
++{
++	DTEntry chosen;
++	const void *property;
++	unsigned length;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "xuanyuan-s3910", &property, &length) != kSuccess ||
++	    length != sizeof(uint32_t) || *(const uint32_t *)property != 1) {
++		return;
++	}
++	s3910_touch.call = thread_call_allocate_with_options(s3910_poll_task, NULL,
++	    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++	if (s3910_touch.call) {
++		hakios_tl("XTOUCH scheduling initial worker\n");
++		s3910_schedule(8000);
++	} else {
++		hakios_tl("XTOUCH failed to allocate worker\n");
++	}
++}
++
++void
++hakios_s3910_stop(void)
++{
++	if (s3910_touch.call) {
++		__atomic_store_n(&s3910_touch.stopped, true, __ATOMIC_RELEASE);
++		thread_call_cancel_wait(s3910_touch.call);
++		thread_call_cancel(s3910_touch.call);
++#if XUANYUAN_TOUCH_TRANSPORT_TIMING
++		hakios_tl("XTOUCH report summary standard=%u raw=%u idle=%u errors=%u attention=%u timeout_up=%u report_up=%u\n",
++		    s3910_timing.standard, s3910_timing.raw, s3910_timing.idle, s3910_timing.errors,
++		    s3910_timing.attention_reads, s3910_timing.timeout_ups, s3910_timing.report_ups);
++#endif
++		s3910_cleanup();
++		hakios_tl("XTOUCH stopped init=%d ready=%u polls=%u raw=%u down=%u move=%u up=%u\n",
++		    s3910_touch.init_status, s3910_touch.initialized, s3910_touch.polls, s3910_touch.raw_reads, s3910_touch.downs, s3910_touch.moves, s3910_touch.ups);
++	}
++}
+--- /dev/null
++++ b/drivers/input/xuanyuan/s3910-protocol.inc
+@@ -0,0 +1,290 @@
++// Board policy adaptation: scripts/prepare_xuanyuan_s3910.py.
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// TouchComm wire values: OnePlus synaptics_hbp/tcm; implementation is independent of Linux.
++#include "S3910.h"
++#include <libkern/libkern.h>
++
++static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | (uint16_t)p[1] << 8); }
++static uint32_t le32(const uint8_t *p) { return le16(p) | (uint32_t)le16(p+2)<<16; }
++static const uint8_t format[] = {0x18,8, 1, 6,8, 7,8, 8,16, 9,16, 3,0};
++
++static uint8_t crc6(const uint8_t *p,unsigned bits) {
++    uint8_t crc=0x3f;
++    for (unsigned i=0;i<bits;++i) {
++        unsigned bit=((crc>>5)^(p[i/8]>>(7-i%8)))&1;
++        crc=(uint8_t)(((crc<<1)&0x3f)^(bit?3:0));
++    }
++    return crc;
++}
++
++static uint16_t crc16(const uint8_t *p,unsigned size) {
++    uint16_t crc=0xffff;
++    for (unsigned i=0;i<size;++i) {
++        crc^=(uint16_t)p[i]<<8;
++        for (unsigned b=0;b<8;++b) crc=(uint16_t)((crc<<1)^((crc&0x8000)?0x1021:0));
++    }
++    return crc;
++}
++
++static int write_v2(struct s3910 *s,uint8_t cmd,const uint8_t *data,unsigned length) {
++    uint8_t packet[S3910_PAYLOAD_MAX+6];unsigned size=4+length+(length?2:0);
++    s->stage="write";s->detail=length;
++    if (length>S3910_PAYLOAD_MAX || (length && !data) || (s->max_write && size>s->max_write)) return -90;
++    packet[0]=cmd;packet[1]=(uint8_t)length;packet[2]=(uint8_t)(length>>8);
++    packet[3]=(uint8_t)((s->sequence++&1)<<6);packet[3]|=crc6(packet,26);
++    if (length) {
++        memcpy(packet+4,data,length);uint16_t crc=crc16(packet,length+4);
++        packet[length+4]=(uint8_t)(crc>>8);packet[length+5]=(uint8_t)crc;
++    }
++    return s->bus.write(s->bus.context,packet,size);
++}
++
++static int response_v2(struct s3910 *s) {
++    uint8_t head[4],body[S3910_PAYLOAD_MAX+6];
++    s->stage="header";s->detail=0;
++    int rc=s->bus.read(s->bus.context,head,sizeof head);if (rc) return rc;
++    s->detail=le32(head);if (crc6(head,32)) return -74;
++    s->code=head[0];s->length=le16(head+1);
++    int discard=s->length>S3910_PAYLOAD_MAX;
++    if (discard && (s->ready || s->code!=0xc0)) return -90;
++    unsigned cap=s->max_read?s->max_read:256;
++    if (cap>sizeof body) cap=sizeof body;
++    if (cap<=6) {s->stage="read limit";s->detail=cap;return -90;}
++    for (unsigned offset=0;offset<s->length;) {
++        unsigned size=s->length-offset;if (size>cap-6) size=cap-6;
++        for (unsigned retry=0;retry<5;++retry) {
++            rc=write_v2(s,retry?8:7,0,0);if (rc) return rc;
++            s->stage="continued";s->detail=0;
++            rc=s->bus.read(s->bus.context,body,size+6);if (rc) return rc;
++            s->detail=le32(body);
++            if (!crc6(body,32) && !crc16(body,size+6)) break;
++            s->stage="body CRC";
++            if (retry==4) return -74;
++        }
++        if (!discard) memcpy(s->payload+offset,body+4,size);
++        offset+=size;
++    }
++    return 0;
++}
++
++static int exchange_v2(struct s3910 *s,uint8_t cmd,const uint8_t *data,unsigned length) {
++    uint8_t sequence=s->sequence;
++    for (unsigned retry=0;retry<5;++retry) {
++        // A requested retransmission keeps the original sequence bit.
++        s->sequence=sequence;
++        int rc=write_v2(s,cmd,data,length);if (rc) return rc;
++        s->bus.sleep_ms(s->bus.context,1);
++        rc=response_v2(s);if (rc) return rc;
++        if (s->code!=8 && s->code!=0xfe) return 0;
++    }
++    s->stage="retry";s->detail=s->code;return -5;
++}
++
++static int request_v2(struct s3910 *s,uint8_t cmd,const uint8_t *data,unsigned length) {
++    unsigned cap=s->max_write?s->max_write:S3910_PAYLOAD_MAX+6,offset=0;
++    if (cap>S3910_PAYLOAD_MAX+6) cap=S3910_PAYLOAD_MAX+6;
++    s->stage="write limit";s->detail=cap;
++    if (length>S3910_PAYLOAD_MAX || (length && (!data || cap<=6)) || cap<4) return -90;
++    do {
++        unsigned size=length-offset;if (size && size>cap-6) size=cap-6;
++        int rc=exchange_v2(s,offset?1:cmd,data?data+offset:0,size);if (rc) return rc;
++        if (s->code==0x10 && cmd!=2) {s->stage="restart";return -104;}
++        if (s->code<0x10 && s->code!=1 && s->code!=4 && s->code!=7) {
++            s->stage="reply";s->detail=s->code;return -5;
++        }
++        offset+=size;
++    } while (offset<length);
++    return 0;
++}
++
++static int message(struct s3910 *s) {
++    if (s->version==2) return exchange_v2(s,0x0a,0,0);
++    uint8_t head[4], body[S3910_PAYLOAD_MAX+7];
++    s->stage="header";s->detail=0;
++    int rc = s->bus.read(s->bus.context, head, sizeof head);
++    if (rc) return rc;
++    s->detail=le32(head);
++    if (head[0] != 0xa5) {
++        if (!s->version && s->detail && s->detail!=0xffffffff && !crc6(head,32)) {
++            s->version=2;return 0; // Identify through a fresh v2 command, as in the vendor detection path.
++        }
++        return -71;
++    }
++    const bool detect=!s->version;
++    s->version=1;
++    s->code = head[1]; s->length = le16(head+2);
++    if (s->length > S3910_PAYLOAD_MAX) {
++        // Xiaomi may still queue raw THP frames after DISABLE_REPORT succeeds.
++        if (s->code!=0xc0 || s->length>4096) return -90;
++        unsigned left=s->length;
++        while (left) {
++            unsigned size=left>S3910_PAYLOAD_MAX?S3910_PAYLOAD_MAX:left;
++            s->stage="continued";s->detail=0;
++            rc=s->bus.read(s->bus.context,body,size+2+(size==left?1+4*(detect||s->crc):0));
++            if (rc) return rc;
++            s->detail=le32(body);
++            if (body[0]!=0xa5 || body[1]!=3) return -71;
++            if (size==left && body[size+2]!=0x5a) {s->stage="padding";s->detail=body[size+2];return -71;}
++#if XUANYUAN_TOUCH_RAW_TRACE || XUANYUAN_TOUCH_RAW_HID
++            if (s->length==sizeof(s->raw)) memcpy(s->raw+s->length-left,body+2,size);
++#endif
++            left-=size;
++        }
++        return 0;
++    }
++    if (!s->length) return 0;
++    // The vendor detection reads EOM, optional CRC/RC and trailing EOM together.
++    s->stage="continued";s->detail=0;
++    rc = s->bus.read(s->bus.context, body, s->length+3+4*(detect||s->crc));
++    if (rc) return rc;
++    s->detail=le32(body);
++    if (body[0] != 0xa5 || body[1] != 3) return -71;
++    if (body[s->length+2] != 0x5a) {s->stage="padding";s->detail=body[s->length+2];return -71;}
++    if (s->code==0x10) s->crc=le16(body+s->length+3)!=0x5a5a;
++    memcpy(s->payload, body+2, s->length);
++    return 0;
++}
++
++static int command(struct s3910 *s, uint8_t cmd, const uint8_t *data, unsigned length) {
++    uint8_t packet[S3910_PAYLOAD_MAX+5];
++    s->command=cmd;s->stage="write";s->detail=length;
++    int rc;
++    if (s->version==2) {
++        rc=request_v2(s,cmd,data,length);
++    } else {
++        if (length > S3910_PAYLOAD_MAX || (length && !data) ||
++            (s->max_write && length+3+2*s->crc > s->max_write)) return -90;
++        packet[0]=cmd; packet[1]=(uint8_t)length; packet[2]=(uint8_t)(length>>8);
++        if (length) memcpy(packet+3,data,length);
++        unsigned size=length+3;
++        if (s->crc) {
++            uint16_t crc=crc16(packet,size);
++            packet[size++]=(uint8_t)crc; packet[size++]=(uint8_t)(crc>>8);
++        }
++        rc=s->bus.write(s->bus.context,packet,size);
++    }
++    if (rc) return rc;
++    for (unsigned n=0;n<300;++n) {
++        if (s->version!=2 || n) {
++            s->bus.sleep_ms(s->bus.context,10);
++            rc=message(s); if (rc) return rc;
++        }
++        if (s->code==1 || (cmd==2 && s->code==0x10)) return 0;
++        if (s->code==0x10) {s->stage="restart";return -104;} // Controller restarted during a command.
++        if (s->code>=0xfe || (s->code && s->code<0x10 && s->code!=4 && s->code!=7)) {
++            s->stage="reply";s->detail=s->code;return -5;
++        }
++    }
++    return -110;
++}
++
++int s3910_start(struct s3910 *s) {
++    if (!s || !s->bus.read || !s->bus.write || !s->bus.sleep_ms) return -22;
++    s->ready=0;s->max_write=0;s->max_read=0;s->crc=0;s->version=0;s->sequence=0;
++    s->command=0;s->mode=0;s->code=0;s->length=0;
++    int rc=message(s);
++    if (rc) return rc;
++    if (s->code!=0x10) {rc=command(s,2,0,0); if (rc) return rc;}
++    s->stage="identify";s->detail=s->length;
++    if (s->length<24) return -71;
++    s->mode=s->payload[1]; s->max_write=le16(s->payload+22);
++    s->detail=s->mode;
++    if (s->mode!=1) return -19;
++    if (s->version==2 && s->length>=26) s->max_read=le16(s->payload+24);
++    uint8_t report=0xc0;
++    rc=command(s,6,&report,1); if (rc) return rc;
++    rc=command(s,0x20,0,0); if (rc) return rc;
++    s->stage="app info";s->detail=s->length;
++    if (s->length<38) return -71;
++    s->detail=le16(s->payload+2);
++    if (s->detail) return -71;
++    s->config_size=le16(s->payload+12);
++    s->max_x=le16(s->payload+32); s->max_y=le16(s->payload+34);
++    s->stage="limits";s->detail=(uint32_t)s->config_size<<16|le16(s->payload+36);
++    if (!s->max_x || !s->max_y || !le16(s->payload+36) || le16(s->payload+36)>S3910_CONTACTS ||
++        s->config_size<sizeof format || s->config_size>S3910_PAYLOAD_MAX) return -71;
++    s->max_objects=le16(s->payload+36);
++    report=0x11;
++    rc=command(s,6,&report,1); if (rc) return rc;
++    // Use the controller's current standard report description. Some Xiaomi
++    // firmware revisions acknowledge SET but keep the built-in description.
++    rc=command(s,0x25,0,0); if (rc) return rc;
++    s->stage="format";s->detail=s->length>=4?le32(s->payload):s->length;
++    rc=xtcm_compile_layout(s->payload,s->length,s->max_objects,&s->layout);
++    if (rc) return rc;
++    report=0x11; rc=command(s,5,&report,1); if (rc) return rc;
++    s->ready=1; return 0;
++}
++
++int s3910_decode(const uint8_t *p,size_t length,uint16_t max_x,uint16_t max_y,struct s3910_frame *out) {
++    if (!p || !out || !max_x || !max_y || !length || p[0]>S3910_CONTACTS || length!=1u+6u*p[0]) return -71;
++    struct s3910_frame frame; memset(&frame,0,sizeof frame); uint16_t seen=0;
++    for (unsigned n=0;n<p[0];++n) {
++        const uint8_t *c=p+1+n*6; unsigned id=c[0];
++        if (id>=S3910_CONTACTS || (seen&(1u<<id))) return -71;
++        seen|=(uint16_t)(1u<<id);
++        uint16_t x=le16(c+2),y=le16(c+4);
++        if (x>max_x || y>max_y) return -71;
++        // Finger and glove classifications are contacts; palms never become fingers.
++        if (c[1]!=1 && c[1]!=2) continue;
++        frame.contact[id].active=1;
++        frame.contact[id].x=(uint16_t)((uint32_t)x*32767/max_x);
++        frame.contact[id].y=(uint16_t)((uint32_t)y*32767/max_y);
++    }
++    *out=frame; return 0;
++}
++
++unsigned s3910_objects(const uint8_t *p,size_t length) {
++    if (!p || !length || p[0]>S3910_CONTACTS || length!=1u+6u*p[0]) return 0;
++    unsigned objects=0;
++    for (unsigned n=0;n<p[0];++n) if (p[1+n*6+1]) ++objects;
++    return objects;
++}
++
++int s3910_poll(struct s3910 *s,struct s3910_frame *out) {
++    if (!s || !out || !s->ready) return -19;
++    if (s->version==2) s->command=0x0a;
++    int rc=message(s); if (rc) return rc;
++    if (s->code==0x10) {s->ready=0;s->stage="restart"; return -104;}
++    if (s->code>=0xfe || (s->code>1 && s->code<0x10 && s->code!=4 && s->code!=7)) {
++        s->stage="reply";s->detail=s->code;return -5;
++    }
++    if (s->code!=0x11) return 0;
++    const int count=xtcm_layout_count(&s->layout,s->payload,s->length);
++    if (count<0) {s->stage="contacts length";s->detail=s->length;return count;}
++    struct s3910_frame frame={0};
++    unsigned seen=0;
++    for (int i=0;i<count;++i) {
++        const unsigned offset=s->layout.prefix+(unsigned)i*s->layout.stride;
++        unsigned values[4]={ (unsigned)i,0,0,0 };
++        for (unsigned f=0;f<4;++f) {
++            const struct xtcm_field field=s->layout.object[f];
++            if (field.width) values[f]=xtcm_extract_bits(s->payload,offset+field.offset,field.width);
++        }
++        const unsigned id=values[0], type=values[1], x=values[2], y=values[3];
++        if (id>=s->max_objects || (seen&(1u<<id))) return -71;
++        seen|=1u<<id;
++        if (type!=1 && type!=2) continue;
++        if (x>s->max_x || y>s->max_y) {s->stage="contacts range";s->detail=(x<<16)|y;return -71;}
++        frame.contact[id].active=1;
++        frame.contact[id].x=(uint16_t)(x*32767/s->max_x);
++        frame.contact[id].y=(uint16_t)(y*32767/s->max_y);
++    }
++    *out=frame; rc=0;
++    if (rc) {s->stage="contacts";s->detail=s->length;}
++    return rc?rc:1;
++}
++
++void s3910_hid_report(const struct s3910_frame *frame,const struct s3910_frame *previous,uint8_t report[62]) {
++    memset(report,0,62); report[0]=3; unsigned count=0;
++    for (unsigned id=0;id<S3910_CONTACTS;++id) {
++        const struct s3910_contact *c=&frame->contact[id];
++        if (!c->active && !previous->contact[id].active) continue;
++        const struct s3910_contact *position=c->active?c:&previous->contact[id];
++        uint8_t *r=report+1+6*count++;
++        r[0]=c->active?3:2; r[1]=(uint8_t)id;
++        r[2]=(uint8_t)position->x; r[3]=(uint8_t)(position->x>>8);
++        r[4]=(uint8_t)position->y; r[5]=(uint8_t)(position->y>>8);
++    }
++    report[61]=(uint8_t)count;
++}
+--- a/xnu/files/osfmk/arm64/loader_return.c
++++ b/xnu/files/osfmk/arm64/loader_return.c
+@@ -445,6 +445,8 @@
+ 	}
+ 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
+ 	if (!as_panic) {
++		extern void hakios_s3910_stop(void);
++		hakios_s3910_stop();
+ 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+ 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+ 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */

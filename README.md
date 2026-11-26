@@ -14,6 +14,10 @@
 
 从 [Wi‑Fi 调试记录](docs/wifi-bringup.md) 可查看同镜像多轮对照、原厂 Android 与 XNU 的 M2/M4 描述符差异，以及 DHCP 和路由的实测结果。记录截至 2026-11-27。
 
+## 从源码构建
+
+[构建说明](docs/build.md) 列出固定的上游版本、三个补丁、arm64 驱动对象和内核的构建步骤，以及完整真机镜像所需的板级输入。
+
 ## 项目参考
 
 - 内核和用户态移植基于 HakiOS。实验记录中的归档提交为 `63fc2b4633bac3af8e57dadab9f5a8d4cb940438`。[HakiOS 上游仓库](https://github.com/oosexgang/hakios-xnu-kernel)
