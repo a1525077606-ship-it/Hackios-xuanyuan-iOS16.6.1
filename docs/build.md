@@ -1,6 +1,6 @@
 # 构建小米 15 Ultra 的 HakiOS 内核和 Peach Wi‑Fi 驱动
 
-[项目首页](../README.md) · [Wi‑Fi 真机记录](wifi-bringup.md)
+[项目首页](../README.md) · [Wi‑Fi 真机记录](wifi-bringup.md) · [临时启动镜像](boot.md)
 
 这套补丁提供三个构建单元。首先生成独立的 arm64 Mach‑O Wi‑Fi 驱动对象，再用 HakiOS 构建 XNU。启用 Wi‑Fi 时还要在本机生成固件对象，一同链接进内核。
 
@@ -95,7 +95,7 @@ xcrun nm -j xnu-src/xnu-8796.121.2/BUILD/obj/mach.development.bcm2837 |
 
 Wi‑Fi 内核预期由 15U 的板级 EFI 在设备树 `/chosen` 写入 `xuanyuan-wifi` 属性。数据布局见内核补丁中的 `xuanyuan-wifi-handoff.h`，依次为 BAR 地址和大小、DMA 地址和大小、SMMU 上下文。EFI 需要先完成端点准备，并提供该板的 64 MiB DMA 窗口。
 
-生成可临时启动的完整镜像还需要对应的 15U EFI 加载器配置、设备树、启动卷和自己的 `20G81` 用户态材料。这些输入与图形基线的打包路径仍需整理成公开配方。上面的命令用于重建源码组件，真机连接结果以 [Wi‑Fi 调试记录](wifi-bringup.md) 中对应镜像的实验为准。
+按 [临时启动镜像](boot.md) 生成板级 EFI、原厂设备树、单核 RAM 诊断镜像和 20G81 用户态卷。图形版还依赖 UFS 只读交接和匹配的启动卷。真机连接结果以 [Wi‑Fi 调试记录](wifi-bringup.md) 中对应镜像的实验为准。
 
 ## 源码与许可
 

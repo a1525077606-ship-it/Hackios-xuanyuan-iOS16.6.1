@@ -1,0 +1,18 @@
+[Defines]
+  INF_VERSION = 0x0001001B
+  BASE_NAME = HighRamProbe
+  FILE_GUID = 4C6AA31B-47EE-49AC-A12E-0CB256A32431
+  MODULE_TYPE = UEFI_APPLICATION
+  VERSION_STRING = 1.0
+  ENTRY_POINT = UefiMain
+[Sources]
+  HighRamProbe.c
+[Packages]
+  MdePkg/MdePkg.dec
+[LibraryClasses]
+  BaseMemoryLib
+  CacheMaintenanceLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiLib
+  UefiApplicationEntryPoint

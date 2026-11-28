@@ -1,0 +1,6 @@
+{
+  "scope": "xuanyuan-highmem2g",
+  "override_id": "nasm-1",
+  "flags": [],
+  "comment": "This AARCH64 platform does not assemble x86 code."
+}

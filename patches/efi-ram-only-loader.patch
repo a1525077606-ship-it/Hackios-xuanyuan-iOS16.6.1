@@ -1,0 +1,423 @@
+--- loader.c
++++ loader.c
+@@ -15,7 +15,12 @@
+ /* ------------------------------------------------------------------------ */
+ /* Fixed conventions shared with the boot shim, the packer and the kernel   */
+ 
++#ifdef RAM_ONLY_HANDOFF
++static uint64_t payload_address;
++#define PAYLOAD_BASE        payload_address
++#else
+ #define PAYLOAD_BASE        0xF0000000ULL
++#endif
+ #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
+ 
+ struct payload_header { uint32_t magic; uint32_t size; };
+@@ -347,17 +352,25 @@
+ static void
+ write_logs(const char *klog, uint64_t klog_len)
+ {
++#ifdef RAM_ONLY_HANDOFF
++	efi_block_io *bio = NULL;
++#else
+ 	efi_block_io *bio = find_log_partition();
++#endif
+ 
+ 	compose_logs(klog, klog_len);
+ 	if (bio == NULL) {
+ 		/* No log partition (QEMU): echo the returned kernel log on the console instead. */
+ 		if (klog != NULL) {
++#ifdef HANDOFF_USB_LOG
++			print("kernel log: %d bytes preserved in RAM for USB export\n", klog_len);
++#else
+ 			print("\n== KERNEL LOG ==\n");
+ 			for (uint64_t i = 0; i < klog_len; i++) {
+ 				put_char(klog[i]);
+ 			}
+ 			print("\n== END OF LOG ==\n");
++#endif
+ 		}
+ 		return;
+ 	}
+@@ -574,6 +587,14 @@
+ 	 */
+ 	.timeout_scale = 20,
+ };
++
++#if defined(RAM_ONLY_HANDOFF) && !defined(HANDOFF_QEMU)
++static const struct platform platform_xuanyuan = {
++	.name = "xuanyuan", .io_base = 0x00400000, .io_size = 0x3fc00000,
++	.gic_dist = 0x16000000, .gic_redist = 0x16080000,
++	.cores = 1, .core_shift = 8,
++};
++#endif
+ 
+ static const struct platform platform_redwood = {
+ 	/* io_base must be non-zero: XNU treats a zero SoC base as "no SoC" and skips clock setup. */
+@@ -2125,6 +2146,10 @@
+ }
+ 
+ /* one request, if there is one: called from core 0's watch loop while the kernel runs */
++#ifdef HANDOFF_UFS20G81
++#include "ufs20g81-service.h"
++#endif
++
+ static void
+ block_poll(void)
+ {
+@@ -2145,6 +2170,14 @@
+ 	op = block_shared.ask.op;
+ 	started = READ_SYSREG(CNTVCT_EL0);
+ 	bytes = 0;
++#ifdef HANDOFF_UFS20G81
++	if (op == BLOCK_OP_READ) {
++		s = ufs20g81_read(part, lba, count, block_buffer);
++		if (s == 0) {
++			bytes = count * UFS_PROBE_BLOCK;
++		}
++	}
++#else
+ 	if (part < block_shared.parts && count != 0 && count <= BLOCK_BUFFER_SIZE / block_shared.part[part].block_size &&
+ 	    lba < block_shared.part[part].blocks && count <= block_shared.part[part].blocks - lba) {
+ 		efi_block_io *bio = block_bios[part];
+@@ -2214,6 +2247,7 @@
+ 			bytes = 0;              /* an operation this loader does not know: nothing is touched */
+ 		}
+ 	}
++#endif
+ 	block_shared.answer.status = (int64_t)s;
+ 	block_shared.answer.ticks += READ_SYSREG(CNTVCT_EL0) - started;
+ 	if (EFI_ERROR(s)) {
+@@ -2780,6 +2814,17 @@
+ 			continue;
+ 		}
+ 		uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
++#if defined(HANDOFF_HIGHMEM2G) && !(defined(HANDOFF_UFS20G81) && defined(HANDOFF_QEMU))
++		const uint64_t high_base = 0x900000000ULL;
++		const uint64_t high_size = 2ULL << 30;
++		const uint64_t high_end = high_base + high_size;
++		if (lo <= high_base && hi >= high_end && (high_end <= pay_lo || pay_hi <= high_base)) {
++			best_base = high_base;
++			best_size = high_size;
++			break;
++		}
++		continue;
++#endif
+ 		/* the payload sits in RAM that UEFI may consider free: stay clear of it */
+ 		if (lo < pay_hi && hi > pay_lo) {
+ 			if (pay_lo - lo > hi - pay_hi && pay_lo > lo) {
+@@ -2803,6 +2848,15 @@
+ 	if (best_size > MAX_MEM_SIZE) {
+ 		best_size = MAX_MEM_SIZE;
+ 	}
++	#if defined(HANDOFF_HIGHMEM2G) && !(defined(HANDOFF_UFS20G81) && defined(HANDOFF_QEMU))
++	if (best_size != (2ULL << 30)) {
++		print("2 GiB high RAM window not wholly available in the UEFI memory map\n");
++		return 0;
++	}
++#elif defined(RAM_ONLY_HANDOFF) && !defined(HANDOFF_QEMU)
++	if (best_size > (256ULL << 20))
++		best_size = 256ULL << 20;
++#endif
+ 	/* UEFI stays alive while the kernel runs, so the kernel must own all of its window. */
+ 	uint64_t claim = best_base;
+ 	efi_status s = BS->allocate_pages(AllocateAddress, EfiLoaderData, best_size >> 12, &claim);
+@@ -2821,6 +2875,11 @@
+  * written to the log partition. Returns 0 if the kernel could not be started.
+  */
+ static int starts_with(const char *s, const char *prefix);
++
++#if defined(HANDOFF_S3910) && !defined(HANDOFF_QEMU)
++#include "s3910-efi-power.h"
++static int s3910_rails_ready;
++#endif
+ 
+ static int
+ run_kernel(int have_checkpoint, uint64_t checkpoint)
+@@ -3011,7 +3070,9 @@
+ 	 */
+ 	hc_requested = 0;
+ 	block_probe_requested = 0;
++#ifndef HANDOFF_UFS20G81
+ 	block_enabled = 0;
++#endif
+ 	for (const char *c = pi.cmdline; *c; c++) {
+ 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
+ 			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
+@@ -3044,6 +3105,12 @@
+ 	if (ufs_requested >= 2) {
+ 		block_start();
+ 	}
++#ifdef HANDOFF_UFS20G81
++	if (!block_enabled || kernel_mpidr == this_mpidr) {
++		print("ufs20g81: the read-only mailbox requires a separate XNU core\n");
++		return 0;
++	}
++#endif
+ 	if (checkpoint == CHECKPOINT_SELFTEST) {
+ 		kernel_mpidr = this_mpidr;
+ 	}
+@@ -3235,6 +3302,11 @@
+ 	dt_prop_u32(&w, "#size-cells", 2);
+ 
+ 	dt_begin(&w, "chosen");
++#if defined(HANDOFF_S3910) && !defined(HANDOFF_QEMU)
++	if (s3910_rails_ready) {
++		dt_prop_u32(&w, "xuanyuan-s3910", 1);
++	}
++#endif
+ 	dt_prop(&w, "random-seed", seed, sizeof(seed));
+ 	dt_prop_u64(&w, "dram-base", phys_base);
+ 	dt_prop_u64(&w, "dram-size", win_size);
+@@ -3428,7 +3500,17 @@
+ 	dt_begin(&w, "gic");
+ 	dt_prop_str(&w, "device_type", "interrupt-controller");
+ 	dt_prop_str(&w, "compatible", "arm,gic-v3");
+-	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base, 0x100000 };
++	uint64_t gicr_span = 0x100000;
++	uint64_t gicr_base = plat->gic_redist;
++#if defined(HANDOFF_UFS20G81) && !defined(HANDOFF_QEMU)
++	/* Stock xuanyuan FDT uses a 0x40000 stride for GICR frames. */
++	gicr_base += 0x40000;
++#endif
++#if defined(RAM_ONLY_HANDOFF) && !defined(HANDOFF_QEMU)
++	/* Only affinity zero is admitted. Describe its single RD/SGI frame. */
++	gicr_span = 0x20000;
++#endif
++	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, gicr_base - plat->io_base, gicr_span };
+ 	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
+ 	dt_end(&w);
+ 	if (plat->uart != 0) {
+@@ -3458,7 +3540,28 @@
+ 	if (kernel_mpidr != this_mpidr) {
+ 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
+ 	}
++	#ifdef RAM_ONLY_HANDOFF
++	if (entry_va < vm_lo || entry_va >= vm_hi || ba->deviceTreeP + slide != dt_pa ||
++	    dt_pa < rd_pa + rd_size || dt_len > ba_pa - dt_pa || top > win_base + win_size ||
++	    (win_base < PAYLOAD_BASE + PAYLOAD_MAX_SIZE && PAYLOAD_BASE < win_base + win_size)) {
++		print("RAM handoff bounds rejected\n");
++		return 0;
++	}
++	print("RAM handoff: payload=%x..%x window=%x..%x GICD=%x GICR=%x span=%x\n",
++	    PAYLOAD_BASE, PAYLOAD_BASE + PAYLOAD_MAX_SIZE, win_base, win_base + win_size,
++	    plat->gic_dist, gicr_base, gicr_span);
++#endif
++#ifdef HANDOFF_DRY_RUN
++	print("dry-run handoff ready: entry=%x adt=%x len=%x args=%x\n",
++	    entry_va + slide, dt_pa, (uint64_t)dt_len, ba_pa);
++	for (;;) {
++		__asm__ volatile ("wfe");
++	}
++#endif
+ 	print("jumping to %x\n", entry_va + slide);
++#ifdef HANDOFF_SCREEN_DIAGNOSTICS
++	BS->stall(15ULL * 1000 * 1000);
++#endif
+ 	flush_log();
+ 	screen_quiet_before_run = screen_quiet;
+ 	screen_quiet = 1;               /* the screen is the kernel's now; the log still takes every line */
+@@ -3539,6 +3642,10 @@
+ 		print("ufs: %d writes into darwin, %d bytes, read back the same; %d refused\n", block_writes,
+ 		    block_write_bytes, block_writes_refused);
+ 	}
++#ifdef HANDOFF_UFS20G81
++	print("ufs20g81: read service completed %d requests, %d bytes, %d failed\n",
++	    block_shared.answer.served, block_shared.answer.bytes, block_shared.answer.failed);
++#endif
+ 	/* ... and its other cores should all be off again: the next kernel cannot start one that is not */
+ 	for (int i = 1; i < cpu_count; i++) {
+ 		int64_t state = psci_call(PSCI_AFFINITY_INFO, cpu_mpidr[i], 0, 0);
+@@ -3614,7 +3721,9 @@
+ #define USB_CHUNK    (1024 * 1024)
+ 
+ static usb_device_protocol *USB;
++#ifndef HANDOFF_USB_LOG
+ static int download_to_ramdisk;     /* set by "oem ramdisk" for the one download that follows */
++#endif
+ static uint8_t *usb_rx_buf, *usb_tx_buf;
+ static int usb_connected;
+ 
+@@ -3683,9 +3792,15 @@
+ 		print("usb: start failed %x\n", s);
+ 		return 0;
+ 	}
+-	if (EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_rx_buf)) ||
+-	    EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_tx_buf))) {
+-		print("usb: no transfer buffers\n");
++	if (EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_rx_buf))) {
++		USB->stop();
++		print("usb: no receive buffer\n");
++		return 0;
++	}
++	if (EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_tx_buf))) {
++		USB->free_transfer_buffer(usb_rx_buf);
++		USB->stop();
++		print("usb: no transmit buffer\n");
+ 		return 0;
+ 	}
+ 	print("usb: started\n");
+@@ -3806,9 +3921,33 @@
+ fb_command(char *cmd)
+ {
+ 	/* a kernel runs on another core, with a live block or without one (running_live alone is NULL without) */
++#ifndef HANDOFF_USB_LOG
+ 	int busy = run_active;
++#endif
+ 
+ 	{
++#ifdef HANDOFF_USB_LOG
++		if (str_eq(cmd, "getvar:product")) {
++			fb_reply("OKAY", "xnulog");
++		} else if (str_eq(cmd, "getvar:version")) {
++			fb_reply("OKAY", "0.5");
++		} else if (str_eq(cmd, "getvar:result")) {
++			fb_reply("OKAY", last_result);
++		} else if (str_eq(cmd, "upload")) {
++			fb_reply_data(staged_len);
++			for (uint64_t sent = 0; sent < staged_len;) {
++				uint64_t chunk = staged_len - sent;
++				if (chunk > USB_CHUNK)
++					chunk = USB_CHUNK;
++				if (usb_tx((const uint8_t *)staged_data + sent, chunk) != (int64_t)chunk)
++					return;
++				sent += chunk;
++			}
++			fb_reply("OKAY", "");
++		} else {
++			fb_reply("FAIL", "RAM log export only");
++		}
++#else
+ 		if (busy && (starts_with(cmd, "oem ramdisk") || starts_with(cmd, "download:") || starts_with(cmd, "oem run") ||
+ 		    starts_with(cmd, "oem selftest") || starts_with(cmd, "oem hang") || starts_with(cmd, "oem recording") ||
+ 		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap"))) {
+@@ -4002,6 +4141,7 @@
+ 		} else {
+ 			fb_reply("FAIL", "unknown command");
+ 		}
++#endif
+ 	}
+ }
+ 
+@@ -4308,6 +4448,115 @@
+ 	print("\n");
+ }
+ 
++#ifdef HANDOFF_RAM_PROBE4G
++#include "ram-probe4g.h"
++#endif
++
++#ifdef HANDOFF_UFS_PROBE
++#include "ufs-readonly-probe.h"
++#endif
++#ifdef HANDOFF_UFS20G81
++#include "ufs20g81-profile.h"
++#else
++#define UFS20G81_EXPECTED_CMDLINE "cpus=1"
++#endif
++
++#ifdef RAM_ONLY_HANDOFF
++efi_status EFIAPI
++xnup_handoff(efi_handle image, efi_system_table *st, uint64_t address)
++{
++	static const efi_guid gop_guid = EFI_GOP_GUID;
++	struct payload_info pi;
++
++	ST = st;
++	BS = st->bs;
++	IMAGE = image;
++	payload_address = address;
++#ifdef HANDOFF_QEMU
++	PLAT = &platform_qemu_virt;
++#else
++	PLAT = &platform_xuanyuan;
++	const uint64_t affinity = READ_SYSREG(MPIDR_EL1) & 0xff00ffffffULL;
++	if (affinity != 0) {
++		print("xuanyuan: single-core handoff requires affinity zero, got %x\n", affinity);
++		return EFI_ERROR_BIT | 3;
++	}
++#endif
++	if (!parse_payload(&pi, 1) || !pi.kernel || !pi.ramdisk || pi.usb_mode ||
++	    pi.forced_base || pi.resident || pi.resident_rd || pi.checkpoint ||
++	    !pi.cmdline || !str_eq(pi.cmdline, UFS20G81_EXPECTED_CMDLINE)) {
++		print("RAM handoff: unsupported payload profile\n");
++		return EFI_ERROR_BIT | 3;
++	}
++	if (!EFI_ERROR(BS->locate_protocol(&gop_guid, NULL, (void **)&GOP)) &&
++	    GOP && GOP->mode && GOP->mode->info && GOP->mode->fb_base) {
++		SCREEN.base = GOP->mode->fb_base;
++		SCREEN.width = GOP->mode->info->width;
++		SCREEN.height = GOP->mode->info->height;
++		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
++	}
++	print("platform %s (RAM-only)\n", PLAT->name);
++#ifdef HANDOFF_RAM_PROBE4G
++	int entered = probe_ram4g();
++	set_result(entered ? "ram4g-allocated-and-released" : "ram4g-not-verified", 0, 0);
++	compose_logs(NULL, 0);
++#elif defined(HANDOFF_UFS_PROBE)
++	int entered = probe_ufs48();
++	set_result(entered ? "ufs48-samples-ready" : "ufs48-not-verified", 0, 0);
++	compose_logs(NULL, 0);
++	if (entered) {
++		static const char marker[] = "\n== UFS48 SAMPLES 2x4096 ==\n";
++		memcpy(out_buf + staged_len, marker, sizeof(marker) - 1);
++		staged_len += sizeof(marker) - 1;
++		memcpy(out_buf + staged_len, ufs_probe_samples, sizeof(ufs_probe_samples));
++		staged_len += sizeof(ufs_probe_samples);
++	}
++#ifdef HANDOFF_QEMU
++	ufs_dump_of("unixnu", "staged", (const uint8_t *)staged_data, staged_len);
++#endif
++#elif defined(HANDOFF_UFS20G81)
++	int entered = 0;
++	if (ufs20g81_start()) {
++#if defined(HANDOFF_S3910) && !defined(HANDOFF_QEMU)
++		s3910_rails_ready = s3910_efi_power();
++		print("XTOUCH EFI rail handoff ready=%d\n", (uint64_t)s3910_rails_ready);
++#endif
++#if defined(HANDOFF_S3910_RPMH_PREFLIGHT) && !defined(HANDOFF_QEMU)
++		entered = s3910_rails_ready;
++		set_result(entered ? "s3910-efi-votes-completed" : "s3910-efi-votes-unverified", 0, 0);
++		compose_logs(NULL, 0);
++#else
++		entered = run_kernel(0, 0);
++#endif
++	} else {
++		set_result("ufs20g81-layout-not-verified", 0, 0);
++	}
++#else
++	int entered = run_kernel(0, 0);
++#endif
++#ifdef HANDOFF_USB_LOG
++#ifdef HANDOFF_UFS_PROBE
++	print("USB RAM log: %d bytes staged (samples are binary)\n", staged_len);
++#else
++	if (!entered)
++		compose_logs(NULL, 0);
++	print("USB RAM log: %d bytes staged (panic data is binary)\n", staged_len);
++#endif
++	if (usb_start()) {
++#ifdef HANDOFF_UFS_PROBE
++		print("USB ready: fastboot get_staged ufs48.bin\n");
++#else
++		print("USB ready: fastboot get_staged panic.bin\n");
++#endif
++		usb_command_loop();
++	}
++	print("USB unavailable: returning to firmware\n");
++#endif
++	if (win_size)
++		BS->free_pages(win_base, win_size >> 12);
++	return entered ? 0 : EFI_ERROR_BIT | 21;
++}
++#else
+ efi_status EFIAPI
+ efi_main(efi_handle image, efi_system_table *st)
+ {
+@@ -4368,3 +4617,5 @@
+ 	reboot();
+ 	return 0;
+ }
++
++#endif /* RAM_ONLY_HANDOFF */

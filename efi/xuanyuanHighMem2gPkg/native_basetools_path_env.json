@@ -1,0 +1,6 @@
+{
+  "scope": "xuanyuan-highmem2g",
+  "override_id": "edk-tools-bin",
+  "flags": [],
+  "comment": "Use native BaseTools selected by EDK_TOOLS_BIN."
+}
